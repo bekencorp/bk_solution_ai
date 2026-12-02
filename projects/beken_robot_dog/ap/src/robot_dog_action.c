@@ -143,10 +143,13 @@ static const robot_dog_action_frame_t s_nodding_motion[] = {
 };
 
 /* ============================ performance groups ============================ */
+/* Build rear-leg support gradually, then settle for 500ms before moving
+ * the front legs so the body does not pitch forward while still unstable. */
 static const robot_dog_action_frame_t s_boxing[] = {
-	ACTION_FRAME(800, 2100, 1000, 2300, 1900, 900,  2000, 700,  1100),
-	ACTION_FRAME(800, 2100, 1000, 1500, 1300, 900,  2000, 1500, 1700),
-	ACTION_FRAME(800, 2100, 1000, 1950, 1300, 800,  2000, 1050, 1700),
+	ACTION_FRAME(1200, 2100, 1000, 2300, 1900, 900,  2000, 700,  1100),
+	ACTION_FRAME(1200, 2100, 1000, 1500, 1300, 900,  2000, 1500, 1700),
+	ACTION_FRAME(1200, 2100, 1000, 1950, 1300, 800,  2000, 1050, 1700),
+	ACTION_FRAME(500,  2100, 1000, 1950, 1300, 800,  2000, 1050, 1700),
 	ACTION_FRAME(500, 2200, 1500, 1950, 1300, 1400, 2100, 1050, 1700),
 	ACTION_FRAME(300, 1600, 900,  1950, 1300, 800,  1500, 1050, 1700),
 	ACTION_FRAME(300, 2200, 1500, 1950, 1300, 1400, 2100, 1050, 1700),

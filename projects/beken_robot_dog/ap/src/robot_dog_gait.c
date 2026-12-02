@@ -25,6 +25,7 @@ static const uint16_t s_power_on_pose[ROBOT_DOG_SERVO_NUM] = {
 
 #define ROBOT_DOG_RAMP_TICK_MS  20U     /* matches the 50Hz servo frame rate */
 #define ROBOT_DOG_STAND_RAMP_MS 3000U
+#define ROBOT_DOG_PRONE_RAMP_MS 1500U
 
 /* Return-to-stand ramp duration: 300ms base plus 1ms per 2us of joint delta,
  * capped at 900ms. Small seams (~60us) still take 300ms, while large poses
@@ -35,6 +36,7 @@ static const uint16_t s_power_on_pose[ROBOT_DOG_SERVO_NUM] = {
 
 static uint16_t s_stand_pulse[ROBOT_DOG_SERVO_NUM];
 static bool s_ready;
+static bool s_prone;
 
 /* Linearly interpolate all 8 pulse widths towards the target pose. */
 static void ramp_to_pulses(const uint16_t target[ROBOT_DOG_SERVO_NUM],
@@ -82,20 +84,20 @@ bk_err_t robot_dog_gait_init(void)
 
 	s_ready = true;
 
-	LOGI("stand ramp start pulse: %u/%u %u/%u %u/%u %u/%u\r\n",
+	LOGI("power-on pose pulse: %u/%u %u/%u %u/%u %u/%u\r\n",
 	     s_power_on_pose[0], s_power_on_pose[1], s_power_on_pose[2], s_power_on_pose[3],
 	     s_power_on_pose[4], s_power_on_pose[5], s_power_on_pose[6], s_power_on_pose[7]);
 
-	/* Keep the signal idle for 1s, then output the power-on pose as the first
-	 * frame and ramp to standing. */
+	/* Keep the signal idle for 1s, then start output at the resting pose.
+	 * The dog stays prone until a wake word triggers robot_dog_gait_stand_up(). */
 	rtos_delay_milliseconds(1000);
 
 	ret = robot_dog_servo_start_output();
 	if (ret != BK_OK)
 		LOGE("servo start failed: %d\r\n", ret);
 
-	LOGI("standing up over %dms\r\n", (int)ROBOT_DOG_STAND_RAMP_MS);
-	ramp_to_pulses(s_stand_pulse, ROBOT_DOG_STAND_RAMP_MS);
+	s_prone = true;
+	LOGI("boot pose: prone, waiting for the wake word\r\n");
 
 	return BK_OK;
 }
@@ -105,7 +107,31 @@ void robot_dog_gait_stand(void)
 	if (!s_ready)
 		return;
 
+	s_prone = false;
 	robot_dog_servo_set_pulse_all(s_stand_pulse);
+}
+
+void robot_dog_gait_prone(void)
+{
+	if (!s_ready)
+		return;
+
+	ramp_to_pulses(s_power_on_pose, ROBOT_DOG_PRONE_RAMP_MS);
+	s_prone = true;
+}
+
+void robot_dog_gait_stand_up(void)
+{
+	if (!s_ready)
+		return;
+
+	ramp_to_pulses(s_stand_pulse, ROBOT_DOG_STAND_RAMP_MS);
+	s_prone = false;
+}
+
+bool robot_dog_gait_is_prone(void)
+{
+	return s_prone;
 }
 
 void robot_dog_gait_move_to(const uint16_t target[ROBOT_DOG_SERVO_NUM],
@@ -142,6 +168,7 @@ void robot_dog_gait_return_to_stand(void)
 		duration_ms = ROBOT_DOG_RETURN_MAX_MS;
 
 	ramp_to_pulses(s_stand_pulse, duration_ms);
+	s_prone = false;
 }
 
 void robot_dog_gait_walk(float stride_mm, float lift_mm,
@@ -182,4 +209,5 @@ void robot_dog_gait_walk(float stride_mm, float lift_mm,
 
 	/* Return to the standing pose instead of stopping mid-cycle. */
 	ramp_to_pulses(s_stand_pulse, 300U);
+	s_prone = false;
 }

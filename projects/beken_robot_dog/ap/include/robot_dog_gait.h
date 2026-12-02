@@ -2,8 +2,8 @@
  * @file robot_dog_gait.h
  * @brief Power-on pose transition and trot gait control.
  *
- * The PWM output stays idle until the first frame; the robot then ramps up to
- * the standing pose in 3s and can walk forward/backward until asked to stop.
+ * The PWM output starts at the resting pose. A wake word ramps the dog to
+ * standing in 3 s, after which it can walk until asked to stop.
  */
 
 #pragma once
@@ -16,15 +16,20 @@
 extern "C" {
 #endif
 
-/**
- * @brief Initialize the 8 servos and ramp up to the standing pose.
- */
+/** Initialize the 8 servos and hold the resting (prone) pose. */
 bk_err_t robot_dog_gait_init(void);
 
-/**
- * @brief Return all joints to the standing pose.
- */
+/** Return all joints to the standing pose. */
 void robot_dog_gait_stand(void);
+
+/** Ramp down to the resting pose, blocking for about 1.5 s. */
+void robot_dog_gait_prone(void);
+
+/** Ramp up from the current pose to standing, blocking for 3 s. */
+void robot_dog_gait_stand_up(void);
+
+/** Whether the dog is currently holding the resting pose. */
+bool robot_dog_gait_is_prone(void);
 
 /**
  * @brief Linearly interpolate all joints from the current pulses to a target pose.

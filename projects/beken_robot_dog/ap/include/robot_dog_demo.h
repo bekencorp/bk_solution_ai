@@ -20,6 +20,14 @@ extern "C" {
 void robot_dog_demo_start(void);
 
 /**
+ * @brief Request a walk direction from the ASR state machine.
+ *
+ * 0 = stop, 1 = forward, 2 = backward. Only the demo thread drives the PWMs;
+ * forward/backward are refused while the dog is prone.
+ */
+void robot_dog_demo_motion(uint8_t motion);
+
+/**
  * @brief Enable or disable the sonar distance colour feedback at runtime.
  *
  * Disabled by default, so the module LEDs stay off at boot and while ranging.

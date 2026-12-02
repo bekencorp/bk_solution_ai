@@ -6,11 +6,9 @@
  *   voice service opens the on-board DMIC and runs AEC v3 in hardware mode,
  *   bk_asr_service borrows the voice AEC output (ASR_SERVICE_NO_MIC), and the
  *   17-class 20261126 command model is selected before the recognition task
- *   starts. By default the model is linked into flash (libkws_model.a) and a
- *   cache-aligned PSRAM copy is used at runtime; setting
- *   CONFIG_BEKEN_KWS_MODEL_FROM_UDISK makes it load
- *   /sd0/kws_model/bk_kws_commands.tflite instead. Every recognised word is
- *   only printed for now; action binding is intentionally not wired yet.
+ *   starts. The model is linked into flash (libkws_model.a) and a cache-aligned
+ *   PSRAM copy is used at runtime. Recognised labels are posted to the robot
+ *   dog command state machine; no model-processing implementation lives here.
  */
 
 #include "dog_voice.h"
@@ -36,8 +34,14 @@
 #include <components/bk_voice_service_types.h>
 #include <components/bk_voice_read_service.h>
 #include <components/bk_voice_read_service_types.h>
+#include <components/bk_player_service.h>
+#include <components/bk_player_service_types.h>
+#include <components/bk_audio/audio_pipeline/audio_element.h>
+#include <components/bk_audio/audio_pipeline/rb_port.h>
+#include <components/bk_audio/audio_streams/onboard_speaker_stream_v2.h>
 
 #include "bk_kws_asr.h"
+#include "robot_dog_asr.h"
 #if CONFIG_BEKEN_KWS_MODEL_FROM_UDISK
 #include "bk_posix.h"
 #include "bk_partition.h"
@@ -53,6 +57,7 @@
 #define DOG_VOICE_SAMPLE_RATE    16000
 #define DOG_VOICE_FRAME_SIZE     (DOG_VOICE_SAMPLE_RATE * 2 * 20 / 1000) /* 20ms */
 #define DOG_VOICE_MAX_READ_SIZE  1280
+#define DOG_VOICE_TONE_RB_SIZE   (8 * 1024)
 
 #if CONFIG_BEKEN_KWS_MODEL_FROM_UDISK
 /* Same Robot V1 AI kit as beken_robot: NAND_VDD gate and Type-C mux. */
@@ -84,6 +89,11 @@ static asr_handle_t s_asr_handle;
 static aud_asr_handle_t s_aud_asr_handle;
 static voice_handle_t s_voice_handle;
 static voice_read_handle_t s_voice_read_handle;
+static bk_player_handle_t s_tone_player;
+static audio_port_handle_t s_tone_output;
+
+extern const uint8_t dog_wake_tone_mp3[];
+extern const uint32_t dog_wake_tone_mp3_len;
 
 /* bk_tflite_asr_recog() writes a label pointer and a score through these. */
 static const char *s_asr_text;
@@ -299,36 +309,29 @@ static int dog_voice_load_model(void)
 }
 #endif /* CONFIG_BEKEN_KWS_MODEL_FROM_UDISK */
 
-/* Command word table: label printed by the 17-class model -> word id.
- * TODO: the label strings are placeholders; replace them with the strings
- *       seen in "voice: heard ..." once a real run log is available.
- * Word id will later be translated into a robot_dog action group:
- *   0 sit_dowm, 1 go_prone, 2 shake_shoulders, 3 nodding_motion,
- *   4 handshake, 5 scrape_a_bow, 6 boxing, 7 stretch_oneself, 8 pee,
- *   9 left_foot_kick, 10 right_foot_kick. */
+/* Semantic labels returned by the internal KWS library -> legacy word ids. */
 typedef struct {
 	const char *label;
 	uint8_t     word_id;
 } dog_voice_word_t;
 
 static const dog_voice_word_t s_word_map[] = {
-	{ "LABEL_01", 0 },
-	{ "LABEL_02", 1 },
-	{ "LABEL_03", 2 },
-	{ "LABEL_04", 3 },
-	{ "LABEL_05", 4 },
-	{ "LABEL_06", 5 },
-	{ "LABEL_07", 6 },
-	{ "LABEL_08", 7 },
-	{ "LABEL_09", 8 },
-	{ "LABEL_10", 9 },
-	{ "LABEL_11", 10 },
-	{ "LABEL_12", 11 },
-	{ "LABEL_13", 12 },
-	{ "LABEL_14", 13 },
-	{ "LABEL_15", 14 },
-	{ "LABEL_16", 15 },
-	{ "LABEL_17", 16 },
+	{ "NiHaoAqi",   1 },
+	{ "HelloChase", 2 },
+	{ "QianJin",    3 },
+	{ "HouTui",     4 },
+	{ "ZhanLi",     5 },
+	{ "ZuoXia",     6 },
+	{ "PaXia",      7 },
+	{ "WoShou",     8 },
+	{ "DouJian",    9 },
+	{ "DianTou",    10 },
+	{ "QuanJi",     11 },
+	{ "SaNiao",     12 },
+	{ "ZuoYi",      13 },
+	{ "ZuoJiaoTi",  14 },
+	{ "YouJiaoTi",  15 },
+	{ "ShenLanYao", 16 },
 };
 
 static int dog_voice_word_lookup(const char *text)
@@ -368,13 +371,128 @@ static void dog_voice_result_handle(void *p1, void *p2)
 	word_id = dog_voice_word_lookup(text);
 	if (word_id >= 0) {
 		LOGI("voice: heard \"%s\" (score=%d) -> word id=%d\n", text, score, word_id);
-	} else {
+		robot_dog_asr_request(word_id);
+	} else if (strcmp(text, "unknown") != 0) {
 		LOGW("voice: heard \"%s\" (score=%d), unknown label\n", text, score);
 	}
 }
 
+static int dog_voice_tone_event(int event, void *params, void *args)
+{
+	(void)args;
+
+	if (event == PLAYER_EVENT_MUSIC_INFO) {
+		audio_element_info_t *music_info = (audio_element_info_t *)params;
+		audio_element_handle_t spk = bk_voice_get_spk_element(s_voice_handle);
+		audio_port_info_t port_info = DEFAULT_AUDIO_PORT_INFO();
+
+		if ((spk == NULL) || (s_tone_output == NULL)) {
+			return BK_FAIL;
+		}
+
+		port_info.chl_num = music_info->channels;
+		port_info.sample_rate = music_info->sample_rates;
+		port_info.bits = music_info->bits;
+		port_info.port_id = 1;
+		port_info.priority = 1;
+		port_info.port = s_tone_output;
+		return onboard_speaker_stream_set_input_port_info(spk, &port_info);
+	}
+
+	return BK_OK;
+}
+
+static void dog_voice_tone_release(void)
+{
+	if (s_tone_player != NULL) {
+		(void)bk_player_stop(s_tone_player);
+	}
+
+	if ((s_tone_output != NULL) && (s_voice_handle != NULL)) {
+		audio_element_handle_t spk = bk_voice_get_spk_element(s_voice_handle);
+		audio_port_info_t port_info = DEFAULT_AUDIO_PORT_INFO();
+
+		if (spk != NULL) {
+			port_info.chl_num = 1;
+			port_info.sample_rate = DOG_VOICE_SAMPLE_RATE;
+			port_info.bits = 16;
+			port_info.port_id = 1;
+			port_info.priority = 1;
+			port_info.port = NULL;
+			(void)onboard_speaker_stream_set_input_port_info(spk, &port_info);
+		}
+	}
+
+	if (s_tone_player != NULL) {
+		(void)bk_player_set_output_port(s_tone_player, NULL);
+		(void)bk_player_destroy(s_tone_player);
+		s_tone_player = NULL;
+	}
+
+	if (s_tone_output != NULL) {
+		(void)audio_port_deinit(s_tone_output);
+		s_tone_output = NULL;
+	}
+}
+
+static bk_err_t dog_voice_tone_init(void)
+{
+	bk_player_cfg_t player_cfg = DEFAULT_PLAYER_NOT_PLAYBACK_CONFIG();
+	player_uri_info_t uri = {0};
+	ringbuf_port_cfg_t port_cfg = RINGBUF_PORT_CFG_DEFAULT();
+
+	player_cfg.event_handle = dog_voice_tone_event;
+	s_tone_player = bk_player_create(&player_cfg);
+	if (s_tone_player == NULL) {
+		LOGE("wake tone player create failed\n");
+		return BK_FAIL;
+	}
+
+	uri.uri_type = PLAYER_URI_TYPE_ARRAY;
+	if ((bk_player_set_decode_type(s_tone_player, AUDIO_DEC_TYPE_MP3) != BK_OK) ||
+	    (bk_player_set_uri(s_tone_player, &uri) != BK_OK)) {
+		LOGE("wake tone player setup failed\n");
+		goto fail;
+	}
+
+	port_cfg.ringbuf_size = DOG_VOICE_TONE_RB_SIZE;
+	s_tone_output = ringbuf_port_init(&port_cfg);
+	if ((s_tone_output == NULL) ||
+	    (bk_player_set_output_port(s_tone_player, s_tone_output) != BK_OK)) {
+		LOGE("wake tone output setup failed\n");
+		goto fail;
+	}
+
+	return BK_OK;
+
+fail:
+	dog_voice_tone_release();
+	return BK_FAIL;
+}
+
+int dog_voice_play_wake_tone(void)
+{
+	player_uri_info_t uri = {0};
+
+	if (!s_voice_running || (s_tone_player == NULL) || (s_tone_output == NULL)) {
+		return BK_FAIL;
+	}
+
+	(void)bk_player_stop(s_tone_player);
+	uri.uri_type = PLAYER_URI_TYPE_ARRAY;
+	uri.uri = (char *)dog_wake_tone_mp3;
+	uri.total_len = dog_wake_tone_mp3_len;
+	if (bk_player_set_uri(s_tone_player, &uri) != BK_OK) {
+		return BK_FAIL;
+	}
+
+	return bk_player_start(s_tone_player);
+}
+
 static void dog_voice_release(void)
 {
+	dog_voice_tone_release();
+
 	if (s_aud_asr_handle != NULL) {
 		(void)bk_aud_asr_stop(s_aud_asr_handle);
 		(void)bk_aud_asr_deinit(s_aud_asr_handle);
@@ -495,7 +613,13 @@ static int dog_voice_start_inner(void)
 		onboard_spk_cfg.sample_rate[i] = DOG_VOICE_SAMPLE_RATE;
 		onboard_spk_cfg.frame_size[i]  = DOG_VOICE_FRAME_SIZE;
 	}
-	onboard_spk_cfg.pa_ctrl_en = false;
+	onboard_spk_cfg.pa_ctrl_en = true;
+	onboard_spk_cfg.pa_ctrl_gpio = 20;
+	onboard_spk_cfg.pa_on_level = 1;
+	onboard_spk_cfg.pa_on_delay = 10;
+	onboard_spk_cfg.pa_off_delay = 30;
+	/* Port 1 mixes the decoded wake-up acknowledgement into the speaker. */
+	onboard_spk_cfg.multi_in_port_num++;
 	voice_cfg->spk_type = SPK_TYPE_ONBOARD;
 	voice_cfg->spk_cfg.onboard_spk_cfg = onboard_spk_cfg;
 
@@ -514,6 +638,11 @@ static int dog_voice_start_inner(void)
 
 	if (BK_OK != bk_voice_start(s_voice_handle)) {
 		LOGE("voice start failed\n");
+		dog_voice_release();
+		return BK_FAIL;
+	}
+
+	if (dog_voice_tone_init() != BK_OK) {
 		dog_voice_release();
 		return BK_FAIL;
 	}

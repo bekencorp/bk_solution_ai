@@ -1,6 +1,6 @@
 /**
  * @file dog_voice.h
- * @brief Offline KWS for the robot dog (phase 1: print the recognised word).
+ * @brief Offline KWS and wake-up acknowledgement tone for the robot dog.
  */
 
 #pragma once
@@ -30,10 +30,11 @@ int dog_voice_start(void);
  */
 int dog_voice_stop(void);
 
-/**
- * @brief Whether the recogniser is currently running.
- */
+/** Whether the recogniser is currently running. */
 bool dog_voice_is_running(void);
+
+/** Play the wake-up acknowledgement tone through the voice speaker path. */
+int dog_voice_play_wake_tone(void);
 
 #ifdef __cplusplus
 }

@@ -2,11 +2,13 @@
  * @file robot_dog_demo.c
  * @brief 8-servo quad demo entry.
  *
- * Boot: ramp up to standing and hold still. Nothing else runs until a CLI
- * command arrives, so every motion is explicit:
+ * Boot: hold the prone pose until a wake word or CLI stand command arrives.
+ * Voice commands are then accepted while the dog is awake:
  *
  *   dog sonar on|off
  *   dog cam on | off
+ *   dog asr wake | state | cmd <1-16>
+ *   dog stand | prone
  *   dog forward | backward | stop
  *   dog action list | all | <0-10>
  *   dog arm status
@@ -35,6 +37,7 @@
 #include "robot_dog_robotic_arm.h"
 #include "robot_dog_sonar.h"
 #include "robot_dog_camera.h"
+#include "robot_dog_asr.h"
 #include "dog_voice.h"
 
 #define TAG "robot_dog"
@@ -60,6 +63,7 @@
 #define DEMO_OBSTACLE_HOLD_MS    2000U
 
 #define DEMO_SONAR_THREAD_STACK 4096
+#define DEMO_DOG_THREAD_STACK   16384
 
 /* Set to 1 to keep the sonar RGB LEDs on: they are not put out at boot and the
  * distance colour feedback is enabled by default. 0 keeps them dark until
@@ -94,11 +98,19 @@ enum {
 	DEMO_ACTION_ALL,
 };
 
+/* Pose command, consumed by the demo thread so the CLI never writes PWMs. */
+enum {
+	DEMO_POSE_NONE = 0,
+	DEMO_POSE_STAND,
+	DEMO_POSE_PRONE,
+};
+
 /* Sentinel index meaning "the whole list" inside robot_dog_demo_actions(). */
 #define DEMO_ACTION_ALL_INDEX 0xFFU
 
 static volatile uint8_t s_sonar_enabled;
 static volatile uint8_t s_motion_cmd;
+static volatile uint8_t s_pose_cmd;
 static volatile uint16_t s_sonar_distance_mm = ROBOT_DOG_SONAR_NO_ECHO;
 static uint8_t s_walk_direction;
 
@@ -337,6 +349,10 @@ static bool robot_dog_demo_walk_should_stop(void)
 	if (s_motion_cmd != s_walk_direction)
 		return true;
 
+	/* A spoken stand/prone ends the walk inside this 20 ms tick. */
+	if (robot_dog_asr_stop_requested())
+		return true;
+
 	return (s_walk_direction == DEMO_MOTION_FORWARD) &&
 	       robot_dog_demo_forward_blocked();
 }
@@ -354,8 +370,10 @@ static void robot_dog_demo_walk(uint8_t direction)
 		LOGI("walk backward\r\n");
 	}
 
+	robot_dog_asr_set_walking(true);
 	robot_dog_gait_walk(stride_mm, ROBOT_DOG_GAIT_LIFT_MM,
 			    robot_dog_demo_walk_should_stop);
+	robot_dog_asr_set_walking(false);
 
 	/* The stop came from the obstacle guard, not from a new command: keep the
 	 * forward command pending so the walk resumes once the path is clear. */
@@ -369,6 +387,21 @@ static void robot_dog_demo_walk(uint8_t direction)
 			     (unsigned int)(s_sonar_distance_mm % 10U));
 		}
 	}
+}
+
+void robot_dog_demo_motion(uint8_t motion)
+{
+	if (motion == 0U) {
+		s_motion_cmd = DEMO_MOTION_NONE;
+		return;
+	}
+
+	if (robot_dog_gait_is_prone()) {
+		LOGE("motion rejected: dog is prone\r\n");
+		return;
+	}
+
+	s_motion_cmd = (motion == 1U) ? DEMO_MOTION_FORWARD : DEMO_MOTION_BACKWARD;
 }
 
 /* Run one pending robotic-arm command. Called from the demo thread only, and
@@ -466,13 +499,28 @@ static void robot_dog_demo_entry(beken_thread_arg_t arg)
 	if (ret != BK_OK)
 		LOGE("robotic arm initial pose failed: %d\r\n", ret);
 
-	/* Boot ends here: standing still and idle until a CLI command arrives. */
-	LOGI("boot done, standing and waiting for commands\r\n");
+	/* Boot ends here: prone and idle until the wake word (or a CLI command). */
+	LOGI("boot done, prone, waiting for the wake word\r\n");
 
 	(void)dog_voice_start();
 	for (;;) {
-		uint8_t action = s_action_cmd;
+		uint8_t action;
+		uint8_t pose;
 		uint8_t command;
+
+		robot_dog_asr_tick();
+
+		action = s_action_cmd;
+		pose = s_pose_cmd;
+
+		if (pose != DEMO_POSE_NONE) {
+			s_pose_cmd = DEMO_POSE_NONE;
+			if (pose == DEMO_POSE_STAND)
+				robot_dog_gait_stand_up();
+			else
+				robot_dog_gait_prone();
+			continue;
+		}
 
 		if (action != DEMO_ACTION_NONE) {
 			uint8_t index = s_action_index;
@@ -504,6 +552,8 @@ static void cli_dog_print_usage(void)
 {
 	LOGI("usage: dog sonar on|off\r\n");
 	LOGI("       dog cam on | off\r\n");
+	LOGI("       dog asr wake | state | cmd <1-16>\r\n");
+	LOGI("       dog stand | prone\r\n");
 	LOGI("       dog forward | backward | stop\r\n");
 	LOGI("       dog action list | all | <index>\r\n");
 	LOGI("       dog arm 9|10 up|down [step_us]\r\n");
@@ -802,7 +852,63 @@ static void cli_dog_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 		return;
 	}
 
+	if (os_strcmp(argv[1], "asr") == 0) {
+		/* Offline check of the state machine, no microphone needed. */
+		if ((argc == 3) && (os_strcmp(argv[2], "state") == 0)) {
+			LOGI("asr state: %s\r\n", robot_dog_asr_state_name());
+			cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
+			return;
+		}
+
+		if ((argc == 3) && (os_strcmp(argv[2], "wake") == 0)) {
+			robot_dog_asr_request(1);
+			cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
+			return;
+		}
+
+		if ((argc == 4) && (os_strcmp(argv[2], "cmd") == 0)) {
+			uint32_t label = os_strtoul(argv[3], NULL, 10);
+
+			if ((label < 1U) || (label > 16U)) {
+				cli_dog_print_usage();
+				cmd_printf("%s", CLI_CMD_RSP_ERROR);
+				return;
+			}
+
+			robot_dog_asr_request((int)label);
+			cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
+			return;
+		}
+
+		cli_dog_print_usage();
+		cmd_printf("%s", CLI_CMD_RSP_ERROR);
+		return;
+	}
+
+	if ((os_strcmp(argv[1], "stand") == 0) || (os_strcmp(argv[1], "prone") == 0)) {
+		bool want_stand = (os_strcmp(argv[1], "stand") == 0);
+
+		if ((s_motion_cmd != DEMO_MOTION_NONE) ||
+		    (s_action_cmd != DEMO_ACTION_NONE) ||
+		    (s_robotic_arm_cmd != DEMO_ROBOTIC_ARM_NONE)) {
+			LOGE("pose rejected: stop walking / finish the running command first\r\n");
+			cmd_printf("%s", CLI_CMD_RSP_ERROR);
+			return;
+		}
+
+		s_pose_cmd = want_stand ? DEMO_POSE_STAND : DEMO_POSE_PRONE;
+		LOGI("command: %s\r\n", want_stand ? "stand" : "prone");
+		cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
+		return;
+	}
+
 	if (os_strcmp(argv[1], "forward") == 0) {
+		if (robot_dog_gait_is_prone()) {
+			LOGE("dog is prone, run 'dog stand' first\r\n");
+			cmd_printf("%s", CLI_CMD_RSP_ERROR);
+			return;
+		}
+
 		s_motion_cmd = DEMO_MOTION_FORWARD;
 		LOGI("command: forward\r\n");
 		cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
@@ -810,6 +916,12 @@ static void cli_dog_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 	}
 
 	if (os_strcmp(argv[1], "backward") == 0) {
+		if (robot_dog_gait_is_prone()) {
+			LOGE("dog is prone, run 'dog stand' first\r\n");
+			cmd_printf("%s", CLI_CMD_RSP_ERROR);
+			return;
+		}
+
 		s_motion_cmd = DEMO_MOTION_BACKWARD;
 		LOGI("command: backward\r\n");
 		cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
@@ -830,7 +942,7 @@ static void cli_dog_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 static bk_err_t robot_dog_demo_cli_init(void)
 {
 	static const struct cli_command s_dog_commands[] = {
-		{"dog", "dog sonar on|off | cam on|off|grab|info | forward | backward | stop | arm ...", cli_dog_cmd},
+		{"dog", "dog sonar on|off | cam on|off | voice on|off|status | asr wake|state|cmd | stand|prone | forward | backward | stop | arm ...", cli_dog_cmd},
 	};
 
 	return (cli_register_commands(s_dog_commands, ARRAY_SIZE(s_dog_commands)) == 0) ?
@@ -846,6 +958,7 @@ void robot_dog_demo_start(void)
 		LOGE("register dog cli failed: %d\r\n", ret);
 
 	dog_voice_init();
+	robot_dog_asr_init();
 	/* The sonar module lights both RGB LEDs blue as soon as it is powered, so
 	 * put them out here instead of waiting for "dog sonar on". A missing module
 	 * only skips this; the sonar thread retries when the demo is enabled. */
@@ -859,7 +972,8 @@ void robot_dog_demo_start(void)
 		LOGE("create sonar thread failed: %d\r\n", ret);
 
 	ret = rtos_create_thread(NULL, BEKEN_DEFAULT_WORKER_PRIORITY, "robot_dog",
-				 (beken_thread_function_t)robot_dog_demo_entry, 4096, NULL);
+				 (beken_thread_function_t)robot_dog_demo_entry,
+				 DEMO_DOG_THREAD_STACK, NULL);
 	if (ret != kNoErr)
 		LOGE("create demo thread failed: %d\r\n", ret);
 }
