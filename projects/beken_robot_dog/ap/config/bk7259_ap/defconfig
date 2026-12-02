@@ -1,0 +1,32 @@
+#
+# Automatically generated project default config. You can update it with menuconfig [D] option.
+# This file contains only differences compared to board defconfig.
+#
+# Minimal robot dog build: PWM servo output + I2C sonar + CLI only.
+CONFIG_GPIO_DUMP_MAP_DEV_DEBUG=y
+CONFIG_PWM=y
+CONFIG_USR_GPIO_CFG_EN=y
+CONFIG_TASK_WDT=n
+
+# Debug log UART (CH340 on Type-C), unchanged from the board default.
+CONFIG_UART1_TX_PIN=43
+CONFIG_UART1_RX_PIN=42
+
+# MIPI CSI camera (GC2053) capture path, ISP SP channel NV12 only.
+# No display / GPU / JPEG / H.264 data path is used by the application.
+CONFIG_ISP=y
+CONFIG_MIPI_CSI=y
+CONFIG_BK_CAMERA=y
+CONFIG_BK_PERIPHERAL=y
+CONFIG_FRAME_BUFFER=y
+CONFIG_CSI_CAMERA=y
+# beken_robot enables both sensors and detects whichever one is fitted; keep
+# the same set here so a CV2005 module is not reported as "not detected".
+CONFIG_CSI_GC2053=y
+CONFIG_CSI_CV2005=y
+CONFIG_MEDIA_SERVICE=y
+# media_service is linked with --whole-archive, so its isp<->jpege/h264e bond
+# objects are always pulled in and need the codec controller entry points.
+# No codec is ever started, this only satisfies the linker.
+CONFIG_BK_ENCODER=y
+CONFIG_BK_DECODER=y
