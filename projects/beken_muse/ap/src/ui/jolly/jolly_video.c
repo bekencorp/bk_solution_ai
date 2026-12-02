@@ -1,17 +1,24 @@
 /**
  * @file jolly_video.c
- * @brief SD-NAND MP4 (H.264) 动画播放器（bk_video_player 引擎版）。
+ * @brief SD-NAND MP4 (H.264) animation player on top of bk_video_player.
  *
- * 播放 1:/jolly/{a,b,question}.mp4（H.264，无音轨）：
- * - 容器解析走 mp4 parser，解码走 HW H264 frame decoder，PP 直接输出
- *   RGB565，免色彩转换；
- * - 两块 320x320 RGB565 帧缓冲来自 16MB UNCODED slab（不占 1.4MB PSRAM
- *   堆，无需开机预分配）；
- * - 零拷贝 ping-pong：buffer_alloc_cb 把空闲帧交给解码器，decode_complete_cb
- *   在 disp 锁内把 canvas 指到刚解码完的帧；解码与显示各用一块，无撕裂；
- * - 无音轨文件自动走视频时钟，引擎自带 24fps PTS 节奏；播完由管理线程
- *   通过 play_file 无缝回卷；
- * - 素材缺失时容器隐藏，2s 重试；上层（voice_chat_page）回退普通布局。
+ * Plays 1:/jolly/{a,b,question}.mp4 (H.264, no audio track):
+ * - the mp4 parser handles the container and the HW H264 frame decoder does
+ *   decoding; PP outputs RGB565 directly, so no color conversion is needed;
+ * - two 320x320 RGB565 frame buffers come from the 16MB UNCODED slab (no
+ *   PSRAM heap usage, no boot-time pre-allocation);
+ * - zero-copy ping-pong: buffer_alloc_cb hands a free frame to the decoder
+ *   and decode_complete_cb only does lock-free bookkeeping (DECODING->PENDING);
+ *   the 30ms timer on the LVGL task is the sole presenter (PENDING->DISPLAYED).
+ *   Decode and display each own one buffer, so there is no tearing. The LVGL
+ *   task (abstract prio 4) is HIGHER native priority than the decode thread
+ *   (abstract prio 6), so the decoder can never starve it; when both slots are
+ *   occupied the alloc callback simply back-pressures the engine;
+ * - files without an audio track run on the video clock; the engine keeps its
+ *   own 24fps PTS cadence, and the manager thread seamlessly loops via
+ *   play_file at EOF;
+ * - when assets are missing the container is hidden and retried every 2s; the
+ *   upper layer (voice_chat_page) falls back to the normal layout.
  */
 #include "jolly_video.h"
 
@@ -43,39 +50,48 @@
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
-#define JV_SCREEN_W      385        /* 逻辑屏 385(宽)x320(高)：物理 320x385 竖屏 + ROTATE_90 */
-#define JV_FRAME_W       384        /* 视频铺满逻辑屏宽（385 是奇数，H264 yuv420 不支持，384 只差 1px） */
+#define JV_SCREEN_W      385        /* logical screen 385(W)x320(H): physical 320x385 portrait panel + ROTATE_90 */
+#define JV_FRAME_W       384        /* video fills the logical width; 385 is odd and unsupported by H264 yuv420, 384 is only 1px off */
 #define JV_FRAME_H       320
 #define JV_FRAME_X       ((JV_SCREEN_W - JV_FRAME_W) / 2)   /* 0 */
 #define JV_FRAME_Y       0
 #define JV_FRAME_BYTES   (JV_FRAME_W * JV_FRAME_H * 2U)     /* RGB565 = 245760 */
 
-#define JV_SLOT_CNT      2          /* ping-pong：一块解码一块显示 */
-#define JV_RETRY_MS      2000       /* 素材缺失重试间隔 */
-/* 3072 会在首次起播时溢出：play_file → mp4 解析（mp4_stco_cache_get_rel
- * 栈上 buf[512] + mp4_stco_cache_t rel[64]≈556B）→ VFS → FATFS → SDIO
- * 的完整链条超过 3KB（2026-11-10 实机 UsageFault STKOF，内核报
- * "Current Task stack overflow: jolly_vid"）。 */
+#define JV_SLOT_CNT      2          /* ping-pong: one slot decoding, one on display */
+#define JV_RETRY_MS      2000       /* retry interval when assets are missing */
+/* Frame presentation is polled by an LVGL timer instead of being pushed from
+ * the decode thread. 30 ms < one 24 fps frame period (41.7 ms), so at most one
+ * frame waits and the added latency is imperceptible. */
+#define JV_DISP_TIMER_MS 30
+/* 3072 overflows on the first play_file: the full call chain play_file ->
+ * mp4 parse (stack buf[512] in mp4_stco_cache_get_rel plus ~556B for
+ * mp4_stco_cache_t rel[64]) -> VFS -> FATFS -> SDIO needs more than 3KB
+ * (on-device UsageFault STKOF on 2026-11-10, kernel reported
+ * "Current Task stack overflow: jolly_vid"). */
 #define JV_CTRL_STACK    6144
 #define JV_CTRL_PRIO     5
 
 typedef enum {
-    JV_SLOT_FREE = 0,   /* 可交给解码器 */
-    JV_SLOT_DECODING,   /* 已交给引擎（alloc 后、complete/free 前） */
-    JV_SLOT_DISPLAYED,  /* canvas 正在显示 */
+    JV_SLOT_FREE = 0,   /* available for the decoder */
+    JV_SLOT_DECODING,   /* owned by the engine (after alloc, before complete/free) */
+    JV_SLOT_PENDING,    /* decoded, waiting for the LVGL timer to present (decode thread never touches LVGL) */
+    JV_SLOT_DISPLAYED,  /* currently bound to the canvas */
 } jv_slot_state_t;
 
 typedef struct {
-    uint8_t          *mem;          /* UNCODED slab 帧缓冲 */
+    uint8_t          *mem;          /* UNCODED slab frame buffer */
     jv_slot_state_t   state;
 } jv_slot_t;
 
 typedef struct {
     lv_obj_t *root;
     lv_obj_t *canvas;
+    lv_timer_t *disp_timer;         /* presentation timer on the LVGL task */
+    volatile int pending_idx;       /* hint of the newest PENDING slot, -1 = none; written by the decode
+                                     * thread and cleared by the timer, which also scans all slots as a fallback */
 
     jv_slot_t slots[JV_SLOT_CNT];
-    int       displayed;            /* canvas 当前指向的 slot */
+    int       displayed;            /* slot currently bound to the canvas */
 
     bk_video_player_engine_handle_t engine;
     bool      engine_open;
@@ -84,24 +100,26 @@ typedef struct {
     beken_semaphore_t ctrl_sem;
     volatile bool task_exit;
     volatile bool task_running;
-    volatile bool want_play;        /* 上层期望播放中 */
-    volatile bool need_replay;      /* 播完一轮，需无缝回卷 */
+    volatile bool want_play;        /* upper layer expects playback to be active */
+    volatile bool need_replay;      /* one round finished; seamless loop required */
     volatile bool clip_changed;
     jolly_clip_t clip;
-    char        path[24];           /* 当前 clip 的文件路径 */
+    char        path[24];           /* file path of the current clip */
 
     bool   mounted;
-    bool   assets_ok;               /* 上次播放尝试成功（素材存在） */
+    bool   mount_owned;             /* true: mounted by this module, can be unmounted at destroy; false: adopted from someone else */
+    bool   assets_ok;               /* last play attempt succeeded (assets present) */
     uint32_t last_retry;
     bool   no_assets_logged;
 } jv_ctx_t;
 
 static jv_ctx_t s_jv;
 
-/* 极小占位帧：destroy 时把 canvas 从 slab 帧上解绑，避免悬空指针。 */
+/* Tiny placeholder frame: at destroy the canvas is detached from the slab
+ * frames first to avoid dangling pointers. */
 static uint16_t s_dummy_fb[4 * 4];
 
-/* clip -> 文件名。question.mp4 不是单字母命名，所以不能再用 %c。 */
+/* clip -> file name. question.mp4 is not a single-letter name, so %c no longer works. */
 static const char *const kJvClipFile[] = {
     "a.mp4",          /* JOLLY_CLIP_VOICE_INPUT */
     "b.mp4",          /* JOLLY_CLIP_REPLY_BUBBLE */
@@ -110,9 +128,10 @@ static const char *const kJvClipFile[] = {
 
 static void jv_clip_path(char *out, size_t cap, jolly_clip_t clip)
 {
-    /* mp4lib 经 VFS open() 访问（video_osi_wrapper），必须用 VFS 挂载
-     * 路径 /sd0，不是 FatFS 盘符 1:（field: f_opendir 能列出文件但
-     * f_open "1:/jolly/a.mp4" 失败，换 /sd0 后正常）。 */
+    /* mp4lib accesses files through VFS open() (video_osi_wrapper), so the
+     * VFS mount path /sd0 must be used instead of the FatFS drive prefix 1:
+     * (field: f_opendir listed files but f_open "1:/jolly/a.mp4" failed;
+     * switching to /sd0 fixed it). */
     if ((int)clip < 0 || (size_t)clip >= sizeof(kJvClipFile) / sizeof(kJvClipFile[0])) {
         clip = JOLLY_CLIP_VOICE_INPUT;
     }
@@ -122,16 +141,42 @@ static void jv_clip_path(char *out, size_t cap, jolly_clip_t clip)
 /* ---- SD-NAND ----------------------------------------------------------------*/
 
 /*
- * 注意：mp4lib 的文件读写经 VFS POSIX open()（video_osi_wrapper），所以
- * 必须走 VFS 挂载点 /sd0，不能用 FatFS 盘符直挂（field: FatFS 层能看到
- * 文件、引擎 open "1:/jolly/a.mp4" 却失败）。VFS 的 FATFS_DEV_SDCARD
- * 在 devices[] 中索引为 1，正好映射到同一张 SD-NAND 的盘符 1:。
- * 为避免同一卷被两个 FATFS 对象重复挂载（缓存不一致），本模块只用
- * VFS mount/umount，不再自己持有 FATFS 句柄。
+ * Note: mp4lib file I/O goes through VFS POSIX open() (video_osi_wrapper),
+ * so it must use the VFS mount point /sd0 rather than a raw FatFS drive
+ * prefix (field: the files were visible at the FatFS layer but the engine's
+ * open "1:/jolly/a.mp4" failed). FATFS_DEV_SDCARD sits at index 1 in the
+ * VFS devices[] table, which maps to drive 1: of the same SD-NAND chip.
+ * To avoid mounting the same volume with two FATFS objects (stale cache
+ * inconsistency), this module only uses VFS mount/umount and never keeps
+ * its own FATFS handle.
  */
+/* Probe whether the VFS mount point is already usable. Must use opendir():
+ * stat() on the mountpoint root maps to f_stat("1:"), which FatFS rejects
+ * for the volume root, so it reports a healthy mount as inaccessible. */
+static bool jv_sd0_accessible(void)
+{
+    DIR *dir = opendir(VFS_SD_0_PATITION_0);
+    if (dir == NULL) {
+        return false;
+    }
+    closedir(dir);
+    return true;
+}
+
 static bool jv_mount(void)
 {
     if (s_jv.mounted) {
+        return true;
+    }
+    /* Another owner (TTS on-demand mount, audio engine, camera debug) may
+     * have mounted the same volume already. Adopt it instead of mounting
+     * again: a second f_mount replaces the registered FATFS object and
+     * orphans the owner's open file handles. Adopted mounts are never
+     * unmounted by us (see jv_unmount). */
+    if (jv_sd0_accessible()) {
+        s_jv.mounted = true;
+        s_jv.mount_owned = false;
+        LOGI("SD-NAND %s already mounted, adopt it\r\n", VFS_SD_0_PATITION_0);
         return true;
     }
     if (board_usb_switch_prepare_nand_access() != BK_OK) {
@@ -151,11 +196,13 @@ static bool jv_mount(void)
         return false;
     }
     s_jv.mounted = true;
+    s_jv.mount_owned = true;
     LOGI("SD-NAND mounted at %s\r\n", VFS_SD_0_PATITION_0);
 
-    /* 诊断：列出素材目录内容（一次性，最多 8 条）。
-     * VFS 挂载后若素材是经 USB MSC 从 PC 侧新拷入的，目录视图以本次
-     * 挂载时刻为准——此处打印即为引擎真实所见。 */
+    /* Diagnostics: list the asset directory once (up to 8 entries). If the
+     * assets were copied from a PC over USB MSC after this mount, the
+     * directory view reflects this mount instant -- which is exactly what
+     * the engine will see. */
     {
         DIR *dir = opendir("/sd0/jolly");
         if (dir != NULL) {
@@ -180,18 +227,29 @@ static bool jv_mount(void)
 static void jv_unmount(void)
 {
     if (s_jv.mounted) {
-        (void)umount(VFS_SD_0_PATITION_0);
+        if (s_jv.mount_owned) {
+            (void)umount(VFS_SD_0_PATITION_0);
+        } else {
+            /* Adopted from another owner (TTS/audio/camera): unmounting
+             * here would break its still-open files. */
+            LOGI("skip umount of adopted %s (another owner)\r\n",
+                 VFS_SD_0_PATITION_0);
+        }
     }
     s_jv.mounted = false;
+    s_jv.mount_owned = false;
 }
 
 /* ---- LVGL --------------------------------------------------------------------*/
 
 /*
- * g_disp_mutex 不可重入：disp 线程（页面 enter/teardown 都在其上）已经持锁，
- * 再调 lv_vendor_disp_lock() 会自我死锁——表现为 LVGL 任务冻结、tp 队列满、
- * 整机无响应（field 2026-11-04）。disp 线程上直接操作 LVGL 是安全的
- * （锁本来就是为了挡其它线程），其它线程（视频解码线程）则必须拿锁。
+ * g_disp_mutex is not recursive: the LVGL task (on which page enter/teardown
+ * run) already holds it, so calling lv_vendor_disp_lock() there would
+ * self-deadlock -- observed as a frozen LVGL task, a full touch queue and an
+ * unresponsive device (field 2026-11-04). Touching LVGL directly on the
+ * LVGL task is safe; these helpers are defensive guards for that path.
+ * The video decode thread never takes this lock at all: it only publishes
+ * PENDING slot states and the timer on the LVGL task does every lv_* call.
  */
 static void jv_disp_lock(void)
 {
@@ -220,11 +278,26 @@ static void jv_show(bool show)
     jv_disp_unlock();
 }
 
-/* ---- 引擎 buffer 回调 ----------------------------------------------------------
- * 帧缓冲生命周期：alloc（FREE->DECODING）-> decode_complete（->DISPLAYED，
- * 旧 DISPLAYED->FREE）；引擎在自己持有失败帧时调 free_cb（DECODING->FREE）。
- * complete 之后引擎不再触碰该缓冲，由我们在切走时回收。
+/* ---- Engine buffer callbacks ---------------------------------------------------
+ * Frame buffer lifecycle: alloc (FREE->DECODING) -> decode_complete (->PENDING,
+ * pure lock-free bookkeeping; the decode thread never calls an LVGL API) ->
+ * the presentation timer on the LVGL task (PENDING->DISPLAYED, old
+ * DISPLAYED->FREE). The engine calls free_cb on frames it still owns when
+ * decoding fails (DECODING->FREE). After complete the engine never touches
+ * the buffer again; we recycle it when the slot is replaced.
+ *
+ * Threading follows the upstream LVGL lv_ffmpeg widget: the producer (decode
+ * thread, abstract prio 6 = lower native priority) and consumer (LVGL task,
+ * abstract prio 4 = higher native priority) are decoupled via volatile slot
+ * states without any display lock, so the engine join in destroy cannot form
+ * a wait cycle with g_disp_mutex. When both slots are occupied the alloc
+ * callback returns NOMEM to back-pressure the engine (plus a 1 tick delay to
+ * avoid a tight retry loop). A persistent NOMEM cannot be a priority
+ * starvation -- the LVGL task outranks the decoder -- so it indicates the
+ * LVGL task/timer is blocked or stopped (see the on-device diagnostics).
  * ------------------------------------------------------------------------------*/
+
+static void jv_present_frame_locked(int idx);
 
 static avdk_err_t jv_frame_alloc_cb(void *user_data, video_player_buffer_t *buffer)
 {
@@ -236,30 +309,47 @@ static avdk_err_t jv_frame_alloc_cb(void *user_data, video_player_buffer_t *buff
         LOGE("frame alloc too big: %lu\r\n", (unsigned long)buffer->length);
         return AVDK_ERR_NOMEM;
     }
+    int free_idx = -1;
     for (int i = 0; i < JV_SLOT_CNT; i++) {
         if (s_jv.slots[i].state == JV_SLOT_FREE) {
-            s_jv.slots[i].state = JV_SLOT_DECODING;
-            buffer->data = s_jv.slots[i].mem;
-            buffer->frame_buffer = NULL;
-            /* user_data 存 idx+1：idx=0 会被回调里的 NULL 校验误判为非法。 */
-            buffer->user_data = (void *)(uintptr_t)(i + 1);
-            static uint32_t s_alloc_log;
-            if (s_alloc_log < 6U) {
-                s_alloc_log++;
-                LOGI("frame alloc idx=%d\r\n", i);
-            }
-            return AVDK_ERR_OK;
+            free_idx = i;
+            break;
         }
     }
-    /* 无空闲帧：返回 NOMEM，引擎会带背压重试（不丢包）。 */
-    static uint32_t s_alloc_warn_ms;
-    uint32_t now = rtos_get_time();
-    if ((uint32_t)(now - s_alloc_warn_ms) >= 1000U) {
-        s_alloc_warn_ms = now;
-        LOGW("frame alloc NOMEM: slot0=%d slot1=%d displayed=%d\r\n",
-             (int)s_jv.slots[0].state, (int)s_jv.slots[1].state, s_jv.displayed);
+
+    if (free_idx < 0) {
+        /* Normal backpressure, not an error: with only two slots one frame is
+         * usually on screen while the other holds the frame just decoded, so a
+         * newly decoded frame can find both busy. The LVGL presentation timer
+         * recycles the older slot within one period (~30ms). Yield one tick so
+         * the engine can requeue the packet and retry. Kept at debug level and
+         * throttled because this happens routinely during steady playback.
+         * Note: the Beken RTOS rule is "smaller abstraction number = higher
+         * native priority", so the LVGL task (4) outranks the decoder (6) and
+         * cannot be starved here. */
+        static uint32_t s_alloc_warn_ms;
+        uint32_t now = rtos_get_time();
+        if ((uint32_t)(now - s_alloc_warn_ms) >= 1000U) {
+            s_alloc_warn_ms = now;
+            LOGD("frame alloc busy: slot0=%d slot1=%d displayed=%d\r\n",
+                 (int)s_jv.slots[0].state, (int)s_jv.slots[1].state,
+                 s_jv.displayed);
+        }
+        rtos_delay_milliseconds(1);
+        return AVDK_ERR_NOMEM;
     }
-    return AVDK_ERR_NOMEM;
+
+    s_jv.slots[free_idx].state = JV_SLOT_DECODING;
+    buffer->data = s_jv.slots[free_idx].mem;
+    buffer->frame_buffer = NULL;
+    /* user_data holds idx+1: idx=0 would be mistaken for invalid by the NULL check in the callbacks. */
+    buffer->user_data = (void *)(uintptr_t)(free_idx + 1);
+    static uint32_t s_alloc_log;
+    if (s_alloc_log < 6U) {
+        s_alloc_log++;
+        LOGI("frame alloc idx=%d\r\n", free_idx);
+    }
+    return AVDK_ERR_OK;
 }
 
 static void jv_frame_free_cb(void *user_data, video_player_buffer_t *buffer)
@@ -287,48 +377,72 @@ static void jv_video_decode_complete_cb(void *user_data,
 {
     (void)user_data;
     (void)meta;
-    /* 诊断：cb 入口就记录，user_data 为空也能看见。 */
-    static uint32_t s_cb_count;
-    s_cb_count++;
-    bool verbose = (s_cb_count <= 5U) || ((s_cb_count % 48U) == 0U);
-    if (verbose) {
-        LOGD("cb #%lu entry buf=%p data=%p user_data=%p len=%lu\r\n",
-             (unsigned long)s_cb_count, buffer, buffer ? buffer->data : NULL,
-             buffer ? buffer->user_data : NULL,
-             buffer ? (unsigned long)buffer->length : 0UL);
-    }
     if (buffer == NULL || buffer->data == NULL || buffer->user_data == NULL) {
         return;
     }
-    int idx = (int)(uintptr_t)buffer->user_data - 1;   /* alloc 存的是 idx+1 */
+    int idx = (int)(uintptr_t)buffer->user_data - 1;   /* alloc stored idx+1 */
     if (idx < 0 || idx >= JV_SLOT_CNT) {
         return;
     }
 
-    jv_disp_lock();
-    if (verbose) {
-        LOGD("cb #%lu idx=%d got disp_lock canvas=%p\r\n",
-             (unsigned long)s_cb_count, idx, s_jv.canvas);
+    if (s_jv.slots[idx].state != JV_SLOT_DECODING) {
+        return;
     }
-    if (s_jv.canvas != NULL && lv_obj_is_valid(s_jv.canvas)) {
-        lv_canvas_set_buffer(s_jv.canvas, s_jv.slots[idx].mem,
-                             JV_FRAME_W, JV_FRAME_H, LV_COLOR_FORMAT_RGB565);
-        int old = s_jv.displayed;
-        s_jv.slots[idx].state = JV_SLOT_DISPLAYED;
-        s_jv.displayed = idx;
-        if (old >= 0 && old != idx &&
-            s_jv.slots[old].state == JV_SLOT_DISPLAYED) {
-            s_jv.slots[old].state = JV_SLOT_FREE;
-        }
-        lv_obj_invalidate(s_jv.canvas);
-    } else {
-        /* canvas 已销毁：直接回收 */
-        s_jv.slots[idx].state = JV_SLOT_FREE;
-    }
-    jv_disp_unlock();
+    /* Lock-free handoff only: the decode thread must never call an lv_* API
+     * or take g_disp_mutex, otherwise the engine join inside
+     * jolly_video_destroy() (running on the mutex-holding LVGL task) could
+     * deadlock (field 2026-11-04 swipe-back freeze). The presentation timer
+     * on the LVGL task is the sole consumer of PENDING slots. */
+    s_jv.slots[idx].state = JV_SLOT_PENDING;
+    s_jv.pending_idx = idx;
 }
 
-/* 码流 packet 缓冲：CODED slab（参考 video_player_example 做法）。 */
+/* Present one PENDING slot on the canvas and rotate ping-pong ownership.
+ * Caller must either hold g_disp_mutex or run on the LVGL task. A PENDING
+ * left without a canvas (teardown in flight) is recycled with no LVGL call. */
+static void jv_present_frame_locked(int idx)
+{
+    if (idx < 0 || idx >= JV_SLOT_CNT ||
+        s_jv.slots[idx].state != JV_SLOT_PENDING) {
+        return;
+    }
+    if (s_jv.canvas == NULL || !lv_obj_is_valid(s_jv.canvas)) {
+        s_jv.slots[idx].state = JV_SLOT_FREE;
+        return;
+    }
+
+    lv_canvas_set_buffer(s_jv.canvas, s_jv.slots[idx].mem,
+                         JV_FRAME_W, JV_FRAME_H, LV_COLOR_FORMAT_RGB565);
+    int old = s_jv.displayed;
+    s_jv.slots[idx].state = JV_SLOT_DISPLAYED;
+    s_jv.displayed = idx;
+    if (old >= 0 && old != idx &&
+        s_jv.slots[old].state == JV_SLOT_DISPLAYED) {
+        s_jv.slots[old].state = JV_SLOT_FREE;
+    }
+    lv_obj_invalidate(s_jv.canvas);
+}
+
+/* Sole frame consumer, running on the LVGL task inside lv_task_handler
+ * (g_disp_mutex already held, so no explicit locking). Scan every slot
+ * rather than trusting pending_idx alone: two frames can complete between
+ * timer ticks, and a single hint would strand the older PENDING slot. */
+static void jv_disp_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+
+    if (s_jv.pending_idx < 0) {
+        return;
+    }
+    s_jv.pending_idx = -1;
+    for (int i = 0; i < JV_SLOT_CNT; i++) {
+        if (s_jv.slots[i].state == JV_SLOT_PENDING) {
+            jv_present_frame_locked(i);
+        }
+    }
+}
+
+/* Bitstream packet buffers: CODED slab (same approach as video_player_example). */
 static avdk_err_t jv_packet_alloc_cb(void *user_data, video_player_buffer_t *buffer)
 {
     (void)user_data;
@@ -360,7 +474,8 @@ static void jv_packet_free_cb(void *user_data, video_player_buffer_t *buffer)
     }
 }
 
-/* 音频桩：片源无音轨，这些回调不会被调用，但引擎校验要求非空。 */
+/* Audio stubs: the assets have no audio track, so these callbacks never run,
+ * but the engine validation requires them to be non-NULL. */
 static avdk_err_t jv_audio_alloc_cb(void *user_data, video_player_buffer_t *buffer)
 {
     (void)user_data;
@@ -392,14 +507,14 @@ static void jv_audio_decode_complete_cb(void *user_data,
     (void)user_data;
     (void)meta;
     (void)buffer;
-    /* 无音轨：不会触发；即便触发也直接丢弃（保持静音）。 */
+    /* No audio track: this never fires; even if it did, drop the frame (stay silent). */
 }
 
 static void jv_finished_cb(void *user_data, const char *file_path)
 {
     (void)user_data;
     (void)file_path;
-    /* 播完一轮：通知管理线程无缝回卷（不能在此上下文直接调 play_file）。 */
+    /* One round finished: ask the manager thread to loop seamlessly (play_file must not be called from this context). */
     s_jv.need_replay = true;
     if (s_jv.ctrl_sem != NULL) {
         rtos_set_semaphore(&s_jv.ctrl_sem);
@@ -412,7 +527,7 @@ static void jv_error_cb(void *user_data, avdk_err_t error)
     LOGW("engine async error=%d\r\n", (int)error);
 }
 
-/* ---- 引擎 --------------------------------------------------------------------*/
+/* ---- Engine -------------------------------------------------------------------*/
 
 static int jv_engine_create(void)
 {
@@ -428,7 +543,7 @@ static int jv_engine_create(void)
     cfg.video.decode_complete_cb = jv_video_decode_complete_cb;
     cfg.video.output_format = PIXEL_FMT_RGB565;
     cfg.video.rotate_degree = 0;
-    cfg.video.display_width = 0;    /* 保持片源 320x320，不做 PP 缩放 */
+    cfg.video.display_width = 0;    /* keep the source 320x320, no PP scaling */
     cfg.video.display_height = 0;
 
     cfg.audio.parser_to_decode_buffer_count = 2;
@@ -490,7 +605,7 @@ static void jv_engine_destroy(void)
     s_jv.engine = NULL;
 }
 
-/* ---- 管理线程：挂载、起播、回卷、缺素材重试 -------------------------------------*/
+/* ---- Manager thread: mount, start playback, loop, missing-asset retry --------*/
 
 static bool jv_engine_start_clip(void)
 {
@@ -527,7 +642,7 @@ static void jv_ctrl_main(void *arg)
             continue;
         }
 
-        /* 首次起播 / 切 clip / 播完回卷 / 失败后到点重试 */
+        /* First start / clip switch / EOF loop / scheduled retry after failure */
         bool want_restart = false;
         if (!engine_playing) {
             if (s_jv.assets_ok || s_jv.last_retry == 0U ||
@@ -535,12 +650,14 @@ static void jv_ctrl_main(void *arg)
                 want_restart = true;
             }
         } else if (s_jv.clip_changed) {
-            want_restart = true;   /* 换片：必须整轮重启（set_file_path） */
+            want_restart = true;   /* clip switch: requires a full restart (set_file_path) */
         } else if (s_jv.need_replay) {
-            /* 同一片 EOF 回卷：seek(0) 走 SDK 的 seek_inplace 路径——
-             * parser/decoder/线程全部保留，只做会话重置。此前用 play_file
-             * 整轮拆建（每 10s 一次），重建期语音发送停摆 3-6 秒，泵积压
-             * 导致 chunk pool 灌满、录音被截断（2026-11-06 实机）。 */
+            /* EOF loop of the same file: seek(0) takes the SDK seek_inplace
+             * path -- parser/decoder/threads are all kept and only the
+             * session is reset. The previous play_file teardown/rebuild
+             * (once every ~10s) stalled voice uplink for 3-6s during
+             * rebuild; the backlog filled the chunk pool and truncated
+             * recordings (on-device 2026-11-06). */
             s_jv.need_replay = false;
             avdk_err_t sret = bk_video_player_engine_seek(s_jv.engine, 0);
             if (sret == AVDK_ERR_OK) {
@@ -571,8 +688,10 @@ static void jv_ctrl_main(void *arg)
             s_jv.last_retry = rtos_get_time();
             engine_playing = false;
             jv_show(false);
-            /* 卸载卷：素材可能是本卷挂载后经 USB MSC 从 PC 拷入的，
-             * FatFS 的旧目录视图看不到新文件，下次重试强制重新挂载。 */
+            /* Unmount the volume: the assets may have been copied from a PC
+             * over USB MSC after this mount, and the stale FatFS directory
+             * view would not show the new files. Force a fresh mount on the
+             * next retry. */
             jv_unmount();
         }
     }
@@ -584,7 +703,7 @@ static void jv_ctrl_main(void *arg)
     rtos_delete_thread(NULL);
 }
 
-/* ---- 公共 API -----------------------------------------------------------------*/
+/* ---- Public API ---------------------------------------------------------------*/
 
 int jolly_video_create(lv_obj_t *parent)
 {
@@ -592,8 +711,9 @@ int jolly_video_create(lv_obj_t *parent)
         return 0;
     }
     memset(&s_jv, 0, sizeof(s_jv));
+    s_jv.pending_idx = -1;
 
-    /* 帧缓冲来自 16MB UNCODED slab，不占 PSRAM 堆；失败整块清理。 */
+    /* Frame buffers come from the 16MB UNCODED slab, not the PSRAM heap; clean up all blocks on failure. */
     for (int i = 0; i < JV_SLOT_CNT; i++) {
         s_jv.slots[i].mem = (uint8_t *)bk_frame_buffer_malloc(
             MEM_SLAB_HEAP_UNCODED, JV_FRAME_BYTES);
@@ -607,7 +727,7 @@ int jolly_video_create(lv_obj_t *parent)
         }
         memset(s_jv.slots[i].mem, 0, JV_FRAME_BYTES);
     }
-    /* canvas 初始绑 slot0；slot1 空闲。 */
+    /* Canvas initially bound to slot0; slot1 stays free. */
     s_jv.slots[0].state = JV_SLOT_DISPLAYED;
     s_jv.slots[1].state = JV_SLOT_FREE;
     s_jv.displayed = 0;
@@ -629,7 +749,7 @@ int jolly_video_create(lv_obj_t *parent)
     lv_obj_clear_flag(canvas, LV_OBJ_FLAG_CLICKABLE);
     s_jv.canvas = canvas;
 
-    jv_show(false);   /* 默认隐藏，起播成功后再显示 */
+    jv_show(false);   /* hidden by default; shown only after playback starts successfully */
 
     if (rtos_init_semaphore(&s_jv.ctrl_sem, 1) != BK_OK) {
         LOGE("sem init failed\r\n");
@@ -643,6 +763,17 @@ int jolly_video_create(lv_obj_t *parent)
     if (rtos_create_thread(&s_jv.ctrl_task, JV_CTRL_PRIO, "jolly_vid",
                            jv_ctrl_main, JV_CTRL_STACK, NULL) != BK_OK) {
         LOGE("ctrl task create failed\r\n");
+        goto fail_engine;
+    }
+
+    /* Sole presentation path: this timer on the LVGL task drains PENDING
+     * slots onto the canvas. The decode thread only publishes PENDING and
+     * never touches LVGL, so no display lock is involved. */
+    s_jv.disp_timer = lv_timer_create(jv_disp_timer_cb, JV_DISP_TIMER_MS, NULL);
+    if (s_jv.disp_timer == NULL) {
+        LOGE("disp timer create failed\r\n");
+        s_jv.task_exit = true;
+        rtos_set_semaphore(&s_jv.ctrl_sem);
         goto fail_engine;
     }
     return 0;
@@ -666,6 +797,16 @@ fail_mem:
 
 void jolly_video_destroy(void)
 {
+    /* Stop the presentation timer first, then join the engine. The decode
+     * thread only does lock-free bookkeeping and never takes g_disp_mutex,
+     * so this join cannot deadlock against the mutex held by the LVGL task
+     * (field 2026-11-04 swipe-back freeze). */
+    if (s_jv.disp_timer != NULL) {
+        lv_timer_delete(s_jv.disp_timer);
+        s_jv.disp_timer = NULL;
+    }
+    s_jv.pending_idx = -1;
+
     s_jv.want_play = false;
     s_jv.task_exit = true;
     if (s_jv.ctrl_sem != NULL) {
@@ -684,7 +825,8 @@ void jolly_video_destroy(void)
         jv_unmount();
     }
 
-    /* 把 canvas 解绑到静态占位帧，再释放 slab；LVGL 对象随父 screen 销毁。 */
+    /* Rebind the canvas to the static placeholder frame before freeing the
+     * slab; the LVGL object itself is destroyed with its parent screen. */
     jv_disp_lock();
     if (s_jv.canvas != NULL && lv_obj_is_valid(s_jv.canvas)) {
         lv_canvas_set_buffer(s_jv.canvas, s_dummy_fb, 4, 4,

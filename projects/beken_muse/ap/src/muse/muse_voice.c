@@ -20,8 +20,11 @@
 
 #include <components/log.h>
 #include <os/os.h>
+
 #include <os/mem.h>
 #include "bk_posix.h"        /* stat(): wakeup ack-tone file presence check */
+#include "bk_partition.h"    /* on-demand VFS /sd0 mount for TTS segments */
+#include "board_usb_switch.h" /* SD-NAND power gate / USB mux handover */
 
 #include "audio_engine.h"
 #include "audio_engine_prompt_tone.h" /* wakeup ack tone (voice-mix port) */
@@ -175,7 +178,7 @@ extern int bkkws_auth_set_default_cred(const char *id, const char *key);
  * title is a short static label, body mirrors the voice_show_turn layout. */
 #define VOICE_SHOW_TITLE_MAX      64U
 #define VOICE_SHOW_BODY_MAX       (VOICE_HEARD_MAX + VOICE_REPLY_MAX + 24U)
-/* Upstream NDJSON_LINE_MAX is 16 KB; keep 8 KB so a long assistant row
+/* Upstream NDJSON_LINE_MAX is 16 KB; keep 8 KB so a long assistant row6778
  * still parses (fields are capped at parse time anyway). */
 #define VOICE_LINE_CAP            8192U
 
@@ -734,12 +737,79 @@ static void voice_tts_seg_cb(void *user, unsigned seg, const char *path,
     s_tts_playing = false;
 }
 
+/* Ensure the VFS mount point backing the TTS segment mp3 files (/sd0)
+ * is usable. The TTS engine never mounts the volume itself: on the
+ * voice-chat path the jolly player or the audio prompt-tone pipeline
+ * mounts it as a side effect, but the AI-camera photo turn starts
+ * neither, so bk_vfs_open() of the first segment fails and the whole
+ * spoken reply is lost (field log: "open /sd0/tts_volc_s0.mp3 failed
+ * (sd0 mounted?)").
+ *
+ * Probe before mount: the camera debug module / audio engine / jolly
+ * player may already have mounted the same physical volume; a second
+ * mount would swap the registered FATFS object underneath their open
+ * handles. The volume is intentionally kept mounted for the session,
+ * matching every other owner. */
+static bool voice_ensure_sd0_mounted(void)
+{
+    /* Probe with opendir(), not stat(): the FatFS adapter turns stat() on
+     * the mountpoint root into f_stat("1:"), which FatFS rejects for the
+     * volume root even when the mount is fully usable (field 2026-11-23:
+     * mount succeeded yet the stat re-check failed and every TTS turn was
+     * wrongly skipped). f_opendir() accepts the root path. */
+    DIR *dir = opendir(VFS_SD_0_PATITION_0);
+    if (dir != NULL) {
+        closedir(dir);
+        return true;
+    }
+
+    if (board_usb_switch_prepare_nand_access() != BK_OK) {
+        LOGE("tts /sd0: USB mux still owned by MSC\r\n");
+        return false;
+    }
+    if (board_sd_nand_power_on() != BK_OK) {
+        LOGE("tts /sd0: NAND power-on failed\r\n");
+        return false;
+    }
+    rtos_delay_milliseconds(50);
+
+    struct bk_fatfs_partition part;
+    memset(&part, 0, sizeof(part));
+    part.part_type = FATFS_DEVICE;
+    part.part_dev.device_name = (void *)FATFS_DEV_SDCARD;
+    part.mount_path = VFS_SD_0_PATITION_0;
+    if (mount("SOURCE_NONE", part.mount_path, "fatfs", 0, &part) != 0) {
+        /* SDIO enumeration can miss the first attempt right after
+         * power-on: mirror the audio engine's one-retry policy. */
+        rtos_delay_milliseconds(100);
+        if (mount("SOURCE_NONE", part.mount_path, "fatfs", 0, &part) != 0) {
+            LOGE("tts /sd0: mount failed\r\n");
+            return false;
+        }
+    }
+    LOGI("tts /sd0: mounted on demand\r\n");
+    /* mount() returning 0 means the volume is registered at /sd0; do not
+     * re-probe with stat(), whose root-path f_stat is unsupported. */
+    return true;
+}
+
 static void voice_tts_main(void *arg)
 {
     (void)arg;
     s_tts_chain_stop = false;
     s_tts_engine_held = false;
     s_tts_ever_played = false;
+    /* The AI-camera photo turn has no jolly player / audio prompt-tone
+     * player to mount /sd0 as a side effect; make the TTS path
+     * self-sufficient instead of relying on an implicit owner. */
+    if (!voice_ensure_sd0_mounted()) {
+        LOGE("tts /sd0 unavailable: skip synthesis, release reply hold\r\n");
+        voice_reply_hold_release();
+        voice_push_hold_release();
+        s_tts_busy = false;
+        rtos_delete_thread(NULL);
+        return;
+    }
     if (muse_tts_volc_synthesize_stream(s_tts_text, voice_tts_seg_cb,
                                         NULL) != 0) {
         voice_reply_hold_release();   /* TTS 失败：正文立即放行，不跟着等 */
@@ -1280,6 +1350,14 @@ static int voice_engine_acquire(void)
         !audio_engine_asr_is_started()) {
         return 0;
     }
+    /* Remember whether our own KWS standby owned the engine before we clear
+     * the flag. The AI-camera stop task calls audio_engine_stop() directly
+     * without going through this module, so by the time a photo-turn TTS
+     * acquires the engine it is already stopped and the running+asr_started
+     * branch below that sets had_kws is skipped -- without this, release()
+     * never rebuilds KWS standby and keyword wakeup is lost after a photo
+     * (field 2026-11-23). */
+    bool standby_was_ours = s_voice.engine_ours;
     s_voice.engine_ours = false;
 
     if (audio_engine_is_running()) {
@@ -1295,15 +1373,24 @@ static int voice_engine_acquire(void)
             LOGW("audio engine busy (RTC/player)\r\n");
             return -1;
         }
-    } else if (!s_voice.engine_inited) {
-        /* audio_engine_start() expects the one-time init (volume/PA state);
-         * the default cfg engine is stopped again right away. */
-        if (audio_engine_init() != AUDIO_ENGINE_SUCCESS) {
-            LOGE("audio_engine_init failed\r\n");
-            return -1;
+    } else {
+#if CONFIG_BEKEN_KWS
+        /* Engine stopped out from under us: if it was our standby engine,
+         * its KWS must be rebuilt when this turn ends. */
+        if (standby_was_ours) {
+            s_voice.had_kws = true;
         }
-        s_voice.engine_inited = true;
-        (void)audio_engine_stop();
+#endif
+        if (!s_voice.engine_inited) {
+            /* audio_engine_start() expects the one-time init (volume/PA
+             * state); the default cfg engine is stopped again right away. */
+            if (audio_engine_init() != AUDIO_ENGINE_SUCCESS) {
+                LOGE("audio_engine_init failed\r\n");
+                return -1;
+            }
+            s_voice.engine_inited = true;
+            (void)audio_engine_stop();
+        }
     }
 
     audio_engine_cfg_t cfg;

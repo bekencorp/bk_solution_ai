@@ -1,16 +1,18 @@
 /**
  * @file jolly_video.h
- * @brief SD-NAND MP4(H.264) 动画播放器：bk_video_player 引擎 + HW H264
- *        解码（RGB565 直出），画面呈到 320x320 LVGL canvas（居中于
- *        385x320 逻辑屏，两侧留边）。
+ * @brief SD-NAND MP4 (H.264) animation player: bk_video_player engine with
+ *        HW H264 decoding (direct RGB565 output), rendered onto a 320x320
+ *        LVGL canvas centered on the 385x320 logical screen with side margins.
  *
- * 素材：/sd0/jolly/a.mp4（语音输入）、b.mp4（回复气泡）、question.mp4
- * （等待回复，已裁成 5s 循环）；H.264 / 无音轨，a/b 320x320、question
- * 384x320。文件不存在时组件保持隐藏，上层页面（voice_chat_page）自动
- * 落回普通布局。
+ * Assets: /sd0/jolly/a.mp4 (voice input), b.mp4 (reply bubble),
+ * question.mp4 (waiting for reply, trimmed to a 5s loop). H.264, no audio
+ * track; a/b are 320x320 and question is 384x320. When the files are missing
+ * the widget stays hidden and the upper layer (voice_chat_page) falls back to
+ * the normal layout automatically.
  *
- * 帧缓冲来自 16MB UNCODED slab（不占 PSRAM 堆）；解码线程与 LVGL
- * 之间以 ping-pong 双缓冲零拷贝交换，无撕裂。播完自动无缝回卷。
+ * Frame buffers come from the 16MB UNCODED slab (no PSRAM heap usage); the
+ * decode thread and LVGL exchange frames via zero-copy ping-pong double
+ * buffering with no tearing. Playback loops seamlessly at EOF.
  */
 #pragma once
 
@@ -23,34 +25,35 @@ extern "C" {
 #endif
 
 typedef enum {
-    JOLLY_CLIP_VOICE_INPUT = 0,   /* 1:/jolly/a.mp4  语音输入页（麦克风） */
-    JOLLY_CLIP_REPLY_BUBBLE,      /* 1:/jolly/b.mp4  回复对话框页 */
-    JOLLY_CLIP_QUESTION,          /* 1:/jolly/question.mp4  等待回复（问号） */
+    JOLLY_CLIP_VOICE_INPUT = 0,   /* 1:/jolly/a.mp4      voice input page (microphone) */
+    JOLLY_CLIP_REPLY_BUBBLE,      /* 1:/jolly/b.mp4      reply dialog page */
+    JOLLY_CLIP_QUESTION,          /* 1:/jolly/question.mp4  waiting for reply (question mark) */
 } jolly_clip_t;
 
 /**
- * @brief 创建播放器容器并启动管理线程（内部建引擎、分配 slab 帧缓冲）。
- * @return 0 成功；非 0 失败。
+ * @brief Create the player container and start the manager thread (the
+ *        engine is created and slab frame buffers are allocated internally).
+ * @return 0 on success; non-zero on failure.
  */
 int  jolly_video_create(lv_obj_t *parent);
 
-/* 销毁：停播、停引擎、回收帧缓冲（LVGL 对象随父 screen 销毁）。 */
+/* Destroy: stop playback, stop the engine and recycle the frame buffers (the LVGL object is destroyed with its parent screen). */
 void jolly_video_destroy(void);
 
 /**
- * @brief 循环播放某条 clip；切 clip 自动从头播。
- * 首次播放时挂载 SD-NAND（1:）；素材缺失时容器隐藏并返回 false，
- * 之后每 2s 自动重试一次。
+ * @brief Loop a clip; switching clips restarts playback from the beginning.
+ * SD-NAND (1:) is mounted on first playback. When assets are missing the
+ * container is hidden and false is returned, with an automatic retry every
+ * 2s afterwards.
  */
 bool jolly_video_play(jolly_clip_t clip);
 
-/* 停播：容器隐藏，引擎停止。 */
+/* Stop playback: hide the container and stop the engine. */
 void jolly_video_stop(void);
 
-/* 当前是否有素材且在播（上层据此决定显不显示后备 UI）。 */
+/* Whether assets are present and playback is active (the upper layer uses this to decide whether the fallback UI is shown). */
 bool jolly_video_available(void);
 
 #ifdef __cplusplus
 }
 #endif
-

@@ -54,6 +54,7 @@ bk_err_t bk_robot_lvgl_resume_display(void);
 #if CONFIG_MUSE_GADGET_VOICE
 #include "muse_voice.h"
 #include "muse_display.h"
+#include "ui/voice_chat_page.h" /* photo turn exits into the voice page */
 #endif
 #if CONFIG_APP_EVT
 #include "app_event.h"
@@ -197,6 +198,15 @@ static uint16_t         s_photo_h    = 0;
 static void            *s_photo_jpeg      = NULL;
 static uint32_t         s_photo_jpeg_size = 0;
 
+#if CONFIG_MUSE_GADGET_VOICE
+/* A Muse photo note was dispatched while frozen: the stop worker must
+ * exit the preview into the voice-chat page (question clip while the
+ * reply is generated, B clip once TTS starts speaking) instead of
+ * popping the legacy full-screen text overlay. Set on the photo worker,
+ * consumed once on the stop worker; volatile because of that handoff. */
+static volatile bool    s_goto_voice_after_stop = false;
+#endif
+
 /* Forward declarations for the app-scoped SD-NAND debug hooks. mount
  * is called once at app init by camera_preview_sdnand_debug_init() in
  * ap_main; save_jpeg is called per shot from photo_task. There is
@@ -254,9 +264,24 @@ static void camera_preview_resume_lvgl(void)
     lv_vendor_disp_unlock();
 
 #if CONFIG_MUSE_GADGET_VOICE
-    /* A Muse reply that landed while the preview owned the screen was
-     * stashed by muse_display (LVGL was stopped); show it now. */
-    (void)muse_display_flush_pending();
+    if (s_goto_voice_after_stop) {
+        /* Photo-turn exit: the voice-chat page presents this turn itself
+         * (question/b jolly clips + history bubble). While the preview is
+         * still active (STOPPING), the public hide API takes its stash
+         * branch -- no LVGL calls, safe off-thread -- and clears any reply
+         * stashed while LVGL was stopped, so the legacy full-screen
+         * overlay can never flash over the new page. The page enter itself
+         * runs under the display lock (off-LVGL-thread call pattern). */
+        s_goto_voice_after_stop = false;
+        (void)muse_display_hide_voice_text();
+        lv_vendor_disp_lock();
+        (void)voice_chat_page_enter();
+        lv_vendor_disp_unlock();
+    } else {
+        /* A Muse reply that landed while the preview owned the screen was
+         * stashed by muse_display (LVGL was stopped); show it now. */
+        (void)muse_display_flush_pending();
+    }
 #endif
 }
 
@@ -284,6 +309,12 @@ static void camera_preview_start_task(void *arg)
 {
     (void)arg;
     LOGI("camera_preview_start_task: begin\n");
+
+    /* Fresh session: a handoff flag can only be left set by an aborted
+     * teardown, never carry it into the new preview. */
+#if CONFIG_MUSE_GADGET_VOICE
+    s_goto_voice_after_stop = false;
+#endif
 
     lv_vendor_stop();
 
@@ -831,6 +862,16 @@ static void camera_preview_photo_task(void *arg)
                                  NULL /* let the VM describe the image */)) {
             LOGW("photo_task: muse_photo_send failed "
                  "(muse offline or another turn in flight?)\n");
+        } else {
+            /* Hand the screen to the voice-chat page. The stop worker
+             * frees the camera slab buffers (NV12 + JPEG) before LVGL
+             * resumes, which is exactly the UNCODED space jolly's frame
+             * buffers need; the voice page shows the question clip during
+             * the WAITING phase and switches to the B clip when the TTS
+             * reply starts. */
+            s_goto_voice_after_stop = true;
+            LOGI("photo_task: photo note sent, exit preview to voice page\n");
+            (void)camera_preview_stop();
         }
 #endif
     }
@@ -899,6 +940,11 @@ int camera_preview_resume_live(void)
      * submitted the image, the interrupt below cancels both the active turn
      * and any query still waiting for the image-ingested notification. */
     s_preview_state = PREVIEW_STATE_RUNNING;
+    /* User discarded the frozen shot before any dispatch: no voice-page
+     * handoff on the next stop. */
+#if CONFIG_MUSE_GADGET_VOICE
+    s_goto_voice_after_stop = false;
+#endif
     camera_preview_wait_photo_worker(PREVIEW_PHOTO_WAIT_MS);
     camera_preview_release_photo();
 
