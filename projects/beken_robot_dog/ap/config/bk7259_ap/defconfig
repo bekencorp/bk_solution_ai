@@ -30,3 +30,72 @@ CONFIG_MEDIA_SERVICE=y
 # No codec is ever started, this only satisfies the linker.
 CONFIG_BK_ENCODER=y
 CONFIG_BK_DECODER=y
+
+# ---------------------------------------------------------------------------
+# Offline KWS: beken KWS (Ethos-U model on the on-board SD-NAND).
+# Same Robot V1 AI kit as beken_robot: NAND_VDD = P53, USB mux = P54.
+# Phase 1 only prints the recognised word, no action binding yet.
+# ---------------------------------------------------------------------------
+CONFIG_AUDIO=y
+CONFIG_AUD_DRIVER_V2=y
+CONFIG_AUDIO_ADC=y
+CONFIG_AUDIO_DAC=y
+CONFIG_AUDIO_PLAY=y
+CONFIG_AUD_PARAM_CTRL=y
+# Same switch as beken_robot. The Kconfig symbol lives in
+# solution_ai/components/audio_engine/Kconfig (depends on BK_AUDIO_ENGINE), so
+# in this project it is currently an undefined symbol and has no effect: it
+# only becomes active once audio_engine and ap/audio_param/audio_para.c are
+# pulled into the dog build.
+CONFIG_AE_AUDIO_PARAM=y
+# ADK depends on FreeRTOS queue sets; the voice service / KWS model loader
+# also needs the POSIX layer (bk_posix.h).
+CONFIG_FREERTOS_USE_QUEUE_SETS=y
+CONFIG_FREERTOS_POSIX=y
+CONFIG_ADK=y
+CONFIG_ADK_USE_PSRAM=y
+CONFIG_ADK_AEC_V3_ALGORITHM=y
+CONFIG_ADK_AEC_V3_USE_DTCM=y
+CONFIG_ADK_AEC_V3_ALGORITHM_COMPONENT_V2=y
+CONFIG_ADK_EQ_ALGORITHM=y
+CONFIG_ADK_ARRAY_STREAM=y
+CONFIG_ADK_RAW_STREAM=y
+CONFIG_ADK_G711_ENCODER=y
+CONFIG_ADK_G711_DECODER=y
+CONFIG_ADK_ONBOARD_MIC_STREAM=y
+CONFIG_ADK_ONBOARD_MIC_STREAM_V2=y
+CONFIG_ADK_ONBOARD_SPEAKER_STREAM=y
+CONFIG_ADK_ONBOARD_SPEAKER_STREAM_V2=y
+CONFIG_VOICE_SERVICE=y
+CONFIG_VOICE_SERVICE_USE_PSRAM=y
+CONFIG_VOICE_SERVICE_EQ=y
+CONFIG_VOICE_READ_SERVICE=y
+CONFIG_VOICE_WRITE_SERVICE=y
+# KWS only needs the mic path; keep the uplink/downlink codec at PCM.
+CONFIG_AE_AUDIO_ENCODER_PCM=y
+CONFIG_AE_AUDIO_DECODER_PCM=y
+CONFIG_TFLITE_MICRO=y
+# The 20261126 KWS model is a single Ethos-U65 op, so TFLM must be built with
+# the NPU backend. Without it the SDK builds the CMSIS-NN-only variant, which
+# cannot run this model (and its make rule omits TARGET_TOOLCHAIN_ROOT).
+CONFIG_NPU=y
+CONFIG_NPU_CACHE=y
+CONFIG_ASR_SERVICE=y
+CONFIG_ASR_SERVICE_USE_SRAM=y
+# As in beken_robot: the voice service owns the DMIC + AEC stream, the ASR
+# service only borrows it (bk_voice_get_mic_str + bk_asr_init).
+CONFIG_ASR_SERVICE_NO_MIC=y
+CONFIG_BEKEN_KWS=y
+# CONFIG_BEKEN_KWS_MODEL_FROM_UDISK is not set
+CONFIG_BEKEN_KWS_MODEL_BUFFER_USE_PSRAM=y
+CONFIG_BEKEN_KWS_ARENA_USE_PSRAM=y
+CONFIG_BEKEN_KWS_SCRATCH_USE_PSRAM=y
+
+# /sd0 -> FatFS on SDIO1 (4 GB SD-NAND), models live in /sd0/kws_model.
+CONFIG_SDCARD=y
+CONFIG_FATFS=y
+CONFIG_FATFS_SDCARD=y
+CONFIG_VFS=y
+CONFIG_SDIO_USE_GROUP1=y
+CONFIG_SDCARD_HOST_ID=1
+CONFIG_SDCARD_BUSWIDTH_4LINE=y

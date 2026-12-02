@@ -35,6 +35,7 @@
 #include "robot_dog_robotic_arm.h"
 #include "robot_dog_sonar.h"
 #include "robot_dog_camera.h"
+#include "dog_voice.h"
 
 #define TAG "robot_dog"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -468,6 +469,7 @@ static void robot_dog_demo_entry(beken_thread_arg_t arg)
 	/* Boot ends here: standing still and idle until a CLI command arrives. */
 	LOGI("boot done, standing and waiting for commands\r\n");
 
+	(void)dog_voice_start();
 	for (;;) {
 		uint8_t action = s_action_cmd;
 		uint8_t command;
@@ -509,6 +511,7 @@ static void cli_dog_print_usage(void)
 	LOGI("       dog arm grab | drop | init\r\n");
 	LOGI("       dog arm reach | save | <shoulder_us> <elbow_us>\r\n");
 	LOGI("       dog arm status\r\n");
+	LOGI("       dog voice on | off | status\r\n");
 }
 
 /* Camera on/off only. Camera and sonar share P70/P71 through the software I2C
@@ -573,6 +576,34 @@ static void cli_dog_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 			cli_dog_print_usage();
 			cmd_printf("%s", CLI_CMD_RSP_ERROR);
 		}
+		return;
+	}
+
+	if (os_strcmp(argv[1], "voice") == 0) {
+		if (argc == 3 && os_strcmp(argv[2], "on") == 0) {
+			if (dog_voice_start() != BK_OK) {
+				LOGE("voice start failed\r\n");
+				cmd_printf("%s", CLI_CMD_RSP_ERROR);
+				return;
+			}
+			cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
+			return;
+		}
+
+		if (argc == 3 && os_strcmp(argv[2], "off") == 0) {
+			(void)dog_voice_stop();
+			cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
+			return;
+		}
+
+		if (argc == 2 || (argc == 3 && os_strcmp(argv[2], "status") == 0)) {
+			LOGI("voice: %s\r\n", dog_voice_is_running() ? "on" : "off");
+			cmd_printf("%s", CLI_CMD_RSP_SUCCEED);
+			return;
+		}
+
+		cli_dog_print_usage();
+		cmd_printf("%s", CLI_CMD_RSP_ERROR);
 		return;
 	}
 
@@ -814,6 +845,7 @@ void robot_dog_demo_start(void)
 	if (ret != BK_OK)
 		LOGE("register dog cli failed: %d\r\n", ret);
 
+	dog_voice_init();
 	/* The sonar module lights both RGB LEDs blue as soon as it is powered, so
 	 * put them out here instead of waiting for "dog sonar on". A missing module
 	 * only skips this; the sonar thread retries when the demo is enabled. */
