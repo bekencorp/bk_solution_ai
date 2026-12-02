@@ -31,10 +31,12 @@
 #define PET_DETECTION_MODEL_SD_PATH "1:/tflite/pet_detection_vela.tflite"
 #endif
 
-/* Thresholds match the bk_avdk_smp pet_detection demo: conf=0.6f for recall, iou=0.45f for per-class NMS. */
-static constexpr float k_conf_threshold = 0.6f;
+/* Detection thresholds: conf=0.8f to suppress false positives, iou=0.45f for per-class NMS. */
+static constexpr float k_conf_threshold = 0.8f;
 static constexpr float k_iou_threshold = 0.45f;
 static constexpr int k_max_detections = 32;
+static constexpr uint32_t k_confirm_after_same_class_frames = 3;
+static constexpr uint32_t k_clear_after_empty_frames = 3;
 
 static constexpr const char *k_class_names[k_num_classes] = {
     "cat", "dog",
@@ -63,6 +65,10 @@ static PetDet *s_dets = nullptr;
 static Box *s_out_boxes = nullptr;
 static bool s_tensors_checked = false;
 static uint32_t s_run_count = 0;
+static uint32_t s_empty_frame_count = 0;
+static int s_candidate_class_id = -1;
+static uint32_t s_same_class_frame_count = 0;
+static int s_confirmed_class_id = -1;
 
 /* Optional letterbox inverse-mapping state.
  * 未设置时后处理输出模型输入坐标系坐标（beeken_robot 摄像头 320x320 直通场景）；
@@ -77,6 +83,28 @@ static int s_letterbox_orig_h = k_input_h;
 
 static bool pet_detection_alloc_scratch(void);
 static void pet_detection_free_scratch(void);
+
+static bool pet_detection_class_is_stable(int class_id)
+{
+    if (s_confirmed_class_id == class_id) {
+        return true;
+    }
+
+    if (s_candidate_class_id == class_id) {
+        s_same_class_frame_count++;
+    } else {
+        s_candidate_class_id = class_id;
+        s_same_class_frame_count = 1;
+    }
+
+    if (s_same_class_frame_count < k_confirm_after_same_class_frames) {
+        s_confirmed_class_id = -1;
+        return false;
+    }
+
+    s_confirmed_class_id = class_id;
+    return true;
+}
 
 static bool pet_detection_alloc_scratch(void)
 {
@@ -385,12 +413,18 @@ static int postprocess_yolov8_int8(const int8_t *out_buf,
 }
 
 PetDetectionModel::PetDetectionModel()
+    : pet_detection_result_callback_(nullptr)
 {
 }
 
 void PetDetectionModel::setModelFilePath(const char *path)
 {
     modelFilePath = path;
+}
+
+void PetDetectionModel::setPetDetectionResultCallback(petDetectionResultCallbackT cb)
+{
+    pet_detection_result_callback_ = cb;
 }
 
 void PetDetectionModel::setLetterboxParams(float scale, int pad_top, int pad_left,
@@ -470,6 +504,10 @@ void PetDetectionModel::resourceUnload(void)
 {
     s_tensors_checked = false;
     s_run_count = 0;
+    s_empty_frame_count = 0;
+    s_candidate_class_id = -1;
+    s_same_class_frame_count = 0;
+    s_confirmed_class_id = -1;
     /* 重置 letterbox 状态，避免下一次 resourceLoad 时残留旧参数 */
     s_letterbox_enabled = false;
     s_letterbox_scale = 1.0f;
@@ -583,9 +621,24 @@ int PetDetectionModel::run(uint8_t *data, uint32_t size, bk_pixel_format_t pixel
     }
 
     if (det_count <= 0) {
-        onBoxDetectionCallback(NULL, 0);
+        s_candidate_class_id = -1;
+        s_same_class_frame_count = 0;
+        s_empty_frame_count++;
+        if (s_empty_frame_count >= k_clear_after_empty_frames) {
+            s_confirmed_class_id = -1;
+            onBoxDetectionCallback(NULL, 0);
+        }
         log_interval("PetDetection run total", run_start_us);
         return 0;
+    }
+
+    s_empty_frame_count = 0;
+    const int class_id = s_dets[0].class_id;
+    if (class_id < 0 || class_id >= k_num_classes ||
+        !pet_detection_class_is_stable(class_id)) {
+        onBoxDetectionCallback(NULL, 0);
+        log_interval("PetDetection run total", run_start_us);
+        return det_count;
     }
 
     for (int i = 0; i < det_count; i++) {
@@ -597,10 +650,11 @@ int PetDetectionModel::run(uint8_t *data, uint32_t size, bk_pixel_format_t pixel
     }
     onBoxDetectionCallback(s_out_boxes, det_count);
 
-    const int class_id = s_dets[0].class_id;
-    if (class_id >= 0 && class_id < k_num_classes) {
-        MicroPrintf("PetDetection top class_id=%d (%s) score=%.3f count=%d\r\n",
-                    class_id, k_class_names[class_id], s_dets[0].score, det_count);
+    MicroPrintf("PetDetection top class_id=%d (%s) score=%.3f count=%d\r\n",
+                class_id, k_class_names[class_id], s_dets[0].score, det_count);
+    if (pet_detection_result_callback_ != nullptr) {
+        pet_detection_result_callback_(class_id, k_class_names[class_id],
+                                       s_dets[0].score, det_count);
     }
 
     log_interval("PetDetection run total", run_start_us);

@@ -3,12 +3,16 @@
 
 #include "AvdkDetectionModel.h"
 
+typedef void (*petDetectionResultCallbackT)(int class_id, const char *class_name,
+                                            float score, int count);
+
 class PetDetectionModel : public AvdkDetectionModel
 {
 public:
     PetDetectionModel();
 
     void setModelFilePath(const char *path);
+    void setPetDetectionResultCallback(petDetectionResultCallbackT cb);
     void setLetterboxParams(float scale, int pad_top, int pad_left, int orig_w, int orig_h);
 
     void resolverLoad(void) override;
@@ -17,5 +21,6 @@ public:
     int run(uint8_t *data, uint32_t size, bk_pixel_format_t format) override;
 
 private:
+    petDetectionResultCallbackT pet_detection_result_callback_;
     bool checkTensors(void);
 };
