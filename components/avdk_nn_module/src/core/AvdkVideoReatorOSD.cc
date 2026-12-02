@@ -178,6 +178,13 @@ int AvdkVideoReatorOSD::init(bool init_model)
 
 int AvdkVideoReatorOSD::start()
 {
+    /* Drop any stale "worker exited" notification left by a previous stop so
+     * the next PauseWorker()/stop() waits for THIS worker, not the old one. */
+    if (worker_exited_sem != NULL) {
+        while (rtos_get_semaphore(&worker_exited_sem, 0) == BK_OK) {
+        }
+    }
+
     worker_stop_req = 0;
 
     int ret = rtos_create_hsram_thread(&thread,
@@ -196,10 +203,8 @@ int AvdkVideoReatorOSD::start()
     return 0;
 }
 
-int AvdkVideoReatorOSD::stop()
+int AvdkVideoReatorOSD::PauseWorker()
 {
-    LOGI("AvdkVideoReatorOSD::stop\n");
-
     if (thread != NULL) {
         worker_stop_req = 1;
 
@@ -214,6 +219,38 @@ int AvdkVideoReatorOSD::stop()
             rtos_delay_milliseconds(20);
         }
         thread = NULL;
+    }
+
+    return BK_OK;
+}
+
+int AvdkVideoReatorOSD::SuspendDetection()
+{
+    LOGI("AvdkVideoReatorOSD::SuspendDetection\n");
+
+    int ret = PauseWorker();
+    if (ret != BK_OK) {
+        LOGE("SuspendDetection: pause worker failed (%d)\n", ret);
+        return ret;
+    }
+
+    ret = app_isp_camera_sp_channel_turn_off();
+    if (ret != BK_OK) {
+        LOGE("SuspendDetection: sp channel turn off failed (%d), restart worker\n", ret);
+        (void)start();
+        return ret;
+    }
+
+    return BK_OK;
+}
+
+int AvdkVideoReatorOSD::stop()
+{
+    LOGI("AvdkVideoReatorOSD::stop\n");
+
+    int ret = PauseWorker();
+    if (ret != BK_OK) {
+        return ret;
     }
 
     if (soruce_frame != NULL) {
@@ -325,6 +362,47 @@ int AvdkVideoReatorOSD::OpenISPCamera()
     LOGE("%s, camera open failed after %d full reopen attempts\n",
          __func__, AVDK_OSD_CAM_FULL_REOPEN_RETRY);
     return BK_FAIL;
+}
+
+int AvdkVideoReatorOSD::ResumeDetection()
+{
+    LOGI("AvdkVideoReatorOSD::ResumeDetection\n");
+
+    if (soruce_frame == NULL || detection_model == NULL) {
+        LOGE("ResumeDetection: pipeline not initialized\n");
+        return BK_FAIL;
+    }
+
+    camera_board_config_t *board_config = app_camera_board_config_get();
+    if (board_config == NULL) {
+        LOGE("%s, camera board config is NULL\n", __func__);
+        return BK_FAIL;
+    }
+
+    board_config->isp.sp_width = detection_model->getWidth();
+    board_config->isp.sp_height = detection_model->getHeight();
+    board_config->isp.sp_format = detection_model->getFormat();
+
+    int ret = app_isp_camera_sp_channel_turn_on(board_config);
+    if (ret != BK_OK) {
+        /* SP hot-open failed: the ISP may be wedged, so fall back to the same
+         * full turn_off + settle + reopen path used when entering the page. */
+        LOGE("%s, sp channel turn on failed ret=%d, full reopen\n", __func__, ret);
+        avdk_osd_camera_full_reopen_recover();
+        ret = OpenISPCamera();
+        if (ret != BK_OK) {
+            LOGE("%s, OpenISPCamera failed ret=%d\n", __func__, ret);
+            return ret;
+        }
+    }
+
+    ret = start();
+    if (ret != BK_OK) {
+        LOGE("%s, restart worker failed ret=%d\n", __func__, ret);
+        return ret;
+    }
+
+    return BK_OK;
 }
 
 #if (CONFIG_PSRAM_WRITE_THROUGH)

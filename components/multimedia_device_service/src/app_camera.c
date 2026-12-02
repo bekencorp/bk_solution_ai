@@ -560,6 +560,27 @@ err:
     return AVDK_ERR_GENERIC;
 }
 
+int app_isp_camera_sp_channel_turn_off(void)
+{
+    if (isp_cam_handle.camera_ctlr_handle == NULL)
+    {
+        return AVDK_ERR_OK;
+    }
+
+    if (bk_isp_camera_channel_state_get(isp_cam_handle.camera_ctlr_handle,
+                                        ISP_SP_CHN_ID) != ISP_CHANNEL_STATE_TURN_ON)
+    {
+        return AVDK_ERR_OK;
+    }
+
+    int ret = bk_isp_camera_channel_close(isp_cam_handle.camera_ctlr_handle, ISP_SP_CHN_ID);
+    if (ret != AVDK_ERR_OK)
+    {
+        LOGE("%s, %d, sp channel close failed ret: %d\n", __func__, __LINE__, ret);
+    }
+    return ret;
+}
+
 int app_isp_camera_channel_read(uint8_t channel, uint8_t *frame, uint32_t size, uint32_t timeout)
 {
     if (channel == APP_ISP_MP_CHN_ID)

@@ -30,6 +30,9 @@ void *app_isp_handle_get(void);
 int app_isp_mipi_camera_turn_on(const camera_board_config_t *config);
 int app_isp_dvp_camera_turn_on(camera_parameters_ext_t *paramters);
 int app_isp_camera_sp_channel_turn_on(const camera_board_config_t *config);
+/* Release only the SP channel, leaving MP streaming and the sensor/ISP
+ * powered. Used to park the AI consumer while a pure-UI page is shown. */
+int app_isp_camera_sp_channel_turn_off(void);
 int app_isp_camera_channel_read(uint8_t channel, uint8_t *frame, uint32_t size, uint32_t timeout);
 
 int app_camera_board_config_set(camera_board_config_t *config);

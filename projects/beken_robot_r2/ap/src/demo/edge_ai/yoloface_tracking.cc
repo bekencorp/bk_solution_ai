@@ -156,6 +156,9 @@ typedef enum {
     YOLOFACE_STATE_STARTING,
     YOLOFACE_STATE_RUNNING,
     YOLOFACE_STATE_STOPPING,
+    /* Parked: worker stopped, SP channel closed, but MP/sensor/ISP stay up so
+     * resuming needs no camera reopen (archive/query page). */
+    YOLOFACE_STATE_SUSPENDED,
 } yoloface_state_t;
 
 typedef enum {
@@ -1546,19 +1549,35 @@ out:
     if (s_yoloface_mp_reader_exit_sem != NULL) {
         rtos_set_semaphore(&s_yoloface_mp_reader_exit_sem);
     }
+
+    /* Clear the handle BEFORE self-deleting: a timed-out stop() must be able
+     * to tell the reader is gone instead of waiting forever on a stale handle. */
+    s_yoloface_mp_reader_thread = NULL;
     rtos_delete_thread(NULL);
 }
 
 static int yoloface_mp_reader_start(void)
 {
     if (s_yoloface_mp_reader_thread != NULL) {
-        return BK_OK;
+        /* A previous reader that timed out in stop() is still winding down;
+         * do not hand out a second thread on top of it. */
+        for (int i = 0; i < 200 && s_yoloface_mp_reader_thread != NULL; i++) {
+            rtos_delay_milliseconds(10);
+        }
+        if (s_yoloface_mp_reader_thread != NULL) {
+            bk_printf("yoloface_mp_reader_start: previous reader still alive\n");
+            return BK_FAIL;
+        }
     }
 
     s_yoloface_mp_reader_stop = false;
     if (s_yoloface_mp_reader_exit_sem == NULL &&
         rtos_init_semaphore_ex(&s_yoloface_mp_reader_exit_sem, 1, 0) != BK_OK) {
         return BK_FAIL;
+    }
+
+    /* Drop a stale exit count left by a reader that exited after stop() gave up. */
+    while (rtos_get_semaphore(&s_yoloface_mp_reader_exit_sem, 0) == BK_OK) {
     }
 
     bk_err_t ret = rtos_create_thread(&s_yoloface_mp_reader_thread,
@@ -1584,17 +1603,26 @@ static int yoloface_mp_reader_stop(void)
 
     s_yoloface_mp_reader_stop = true;
 
-    if (s_yoloface_mp_reader_exit_sem != NULL) {
-        bk_err_t ret = rtos_get_semaphore(&s_yoloface_mp_reader_exit_sem, 5000);
-        if (ret != BK_OK) {
-            bk_printf("yoloface_mp_reader_stop: wait exit failed (%d)\n", ret);
-            return ret;
+    /* Poll the handle itself: the reader clears it right before self-delete,
+     * so this works even if the exit semaphore was already consumed. */
+    for (int i = 0; i < 50 && s_yoloface_mp_reader_thread != NULL; i++) {
+        if (s_yoloface_mp_reader_exit_sem != NULL) {
+            (void)rtos_get_semaphore(&s_yoloface_mp_reader_exit_sem, 100);
+        } else {
+            rtos_delay_milliseconds(10);
         }
+    }
+
+    if (s_yoloface_mp_reader_thread != NULL) {
+        bk_printf("yoloface_mp_reader_stop: reader still alive, retry later\n");
+        return BK_FAIL;
+    }
+
+    if (s_yoloface_mp_reader_exit_sem != NULL) {
         rtos_deinit_semaphore(&s_yoloface_mp_reader_exit_sem);
         s_yoloface_mp_reader_exit_sem = NULL;
     }
 
-    s_yoloface_mp_reader_thread = NULL;
     return BK_OK;
 }
 
@@ -1682,19 +1710,85 @@ static void yoloface_detection_config(void)
     }
 }
 
+static int yoloface_detection_resume_pipeline(void)
+{
+    int ret;
+
+    if (s_video_reator == NULL) {
+        bk_printf("yoloface_detection_resume_pipeline: reator is NULL\n");
+        return BK_FAIL;
+    }
+
+    yoloface_restore_model_callbacks();
+
+    /* Suspend tore the blend down so LVGL could own the display again; bring
+     * it back before the MP frames start flowing. */
+    if (s_yoloface_lvgl_camera_blend) {
+        bk_camera_lvgl_blend_config_t blend_cfg = {
+            .bg_width = YOLOFACE_BLEND_BG_W,
+            .bg_height = YOLOFACE_BLEND_BG_H,
+            .bg_frame_size = YOLOFACE_BLEND_BG_SIZE,
+            .fg_width = YOLOFACE_LVGL_CAMERA_W,
+            .fg_height = YOLOFACE_LVGL_CAMERA_H,
+            .fg_x = YOLOFACE_BLEND_FG_X,
+            .fg_y = YOLOFACE_BLEND_FG_Y,
+            .camera_format = BK_PIXEL_FORMAT_NV12,
+            .camera_compress = false,
+            .camera_rotate_degree = 270,
+            .camera_alpha_blend = false,
+        };
+        ret = bk_camera_lvgl_blend_start(&blend_cfg);
+        if (ret != BK_OK) {
+            bk_printf("yoloface_detection_resume_pipeline: blend start failed (%d)\n", ret);
+            return ret;
+        }
+    }
+
+    bk_camera_lvgl_blend_set_first_frame_cb(yoloface_blend_first_frame_cb, NULL);
+
+    ret = s_video_reator->ResumeDetection();
+    if (ret != BK_OK) {
+        bk_printf("yoloface_detection_resume_pipeline: ResumeDetection failed (%d)\n", ret);
+        if (s_yoloface_lvgl_camera_blend) {
+            (void)bk_camera_lvgl_blend_stop();
+        }
+        return ret;
+    }
+
+    bk_camera_lvgl_blend_set_render_ready(true);
+    bk_camera_lvgl_blend_set_suspended(false);
+    yoloface_invalidate_active_screen();
+    return BK_OK;
+}
+
 static void yoloface_detection_start_task(void *arg)
 {
-    (void)arg;
+    bool resume = (arg != NULL);
     int ret = BK_OK;
     bool camera_opened = false;
     bool display_open_attempted = false;
 #if CONFIG_LVGL
     bool model_init_failed = false;
+    bool camera_failed = false;
 #endif
     bool reuse_model = false;
 
     s_yoloface_latest_face_count = -1;
     s_yoloface_latest_face_ms = 0;
+
+    if (resume) {
+        ret = yoloface_detection_resume_pipeline();
+        if (ret != BK_OK) {
+            bk_printf("yoloface_detection_start_task: resume failed (%d), aborting\n", ret);
+            reuse_model = true;
+#if CONFIG_LVGL
+            camera_failed = true;
+#endif
+            camera_opened = app_isp_camera_state_get();
+            goto fail;
+        }
+        goto done;
+    }
 
 #if CONFIG_LVGL
     if (!s_yoloface_lvgl_camera_blend) {
@@ -1786,6 +1880,9 @@ static void yoloface_detection_start_task(void *arg)
     ret = s_video_reator->OpenISPCamera();
     if (ret != BK_OK) {
         bk_printf("yoloface_detection_start_task: OpenISPCamera failed (%d)\n", ret);
+#if CONFIG_LVGL
+        camera_failed = true;
+#endif
         goto fail;
     }
     camera_opened = true;
@@ -1831,6 +1928,7 @@ static void yoloface_detection_start_task(void *arg)
     }
 #endif
 
+done:
     bk_printf("yoloface_detection_start_task: done, exiting worker\n");
     if (s_yoloface_lvgl_camera_blend) {
         s_yoloface_pipeline_ready = true;
@@ -1907,6 +2005,8 @@ fail:
     s_yoloface_lvgl_stopped = false;
     if (model_init_failed) {
         ui_theme_create_popup("Model file not exist!");
+    } else if (camera_failed) {
+        ui_theme_create_popup("摄像头异常，请重试");
     }
 #endif
 
@@ -1925,12 +2025,19 @@ fail:
 
 static int yoloface_detection_start(void)
 {
-    if (s_yoloface_started || s_yoloface_state != YOLOFACE_STATE_IDLE) {
+    bool resume = (s_yoloface_state == YOLOFACE_STATE_SUSPENDED);
+
+    if (s_yoloface_started && !resume) {
+        return 0;
+    }
+    if (!resume && s_yoloface_state != YOLOFACE_STATE_IDLE) {
         return 0;
     }
 
     yoloface_face_recognition_reset_ready_state();
-    s_yoloface_started = true;
+    if (!resume) {
+        s_yoloface_started = true;
+    }
     s_yoloface_state = YOLOFACE_STATE_STARTING;
     s_yoloface_pending_exit = YOLOFACE_EXIT_NONE;
 
@@ -1939,10 +2046,12 @@ static int yoloface_detection_start(void)
                                       YOLOFACE_START_TASK_NAME,
                                       (beken_thread_function_t)yoloface_detection_start_task,
                                       YOLOFACE_START_TASK_STACK_SIZE,
-                                      NULL);
+                                      resume ? (void *)1 : NULL);
     if (ret != BK_OK) {
-        s_yoloface_started = false;
-        s_yoloface_state = YOLOFACE_STATE_IDLE;
+        if (!resume) {
+            s_yoloface_started = false;
+        }
+        s_yoloface_state = resume ? YOLOFACE_STATE_SUSPENDED : YOLOFACE_STATE_IDLE;
         yoloface_face_recognition_reset_ready_state();
         s_yoloface_start_thread = NULL;
         bk_printf("yoloface_detection_start: create thread failed, ret=%d\n", ret);
@@ -1954,6 +2063,18 @@ static int yoloface_detection_start(void)
 
 static bool yoloface_detection_can_start(void)
 {
+    if (s_yoloface_state == YOLOFACE_STATE_SUSPENDED) {
+        if (!s_yoloface_started || s_yoloface_start_thread != NULL) {
+            return false;
+        }
+#if CONFIG_LVGL
+        if (s_yoloface_exit_thread != NULL) {
+            return false;
+        }
+#endif
+        return true;
+    }
+
     /* Pipeline currently active (live or mid-startup). */
     if (s_yoloface_started || s_yoloface_start_thread != NULL ||
         s_yoloface_state != YOLOFACE_STATE_IDLE) {
@@ -1975,6 +2096,10 @@ extern "C" bool yoloface_detection_is_active(void)
         s_yoloface_state == YOLOFACE_STATE_STOPPING) {
         return true;
     }
+
+    if (s_yoloface_state == YOLOFACE_STATE_SUSPENDED) {
+        return false;
+    }
 #if CONFIG_LVGL
     if (s_yoloface_exit_thread != NULL) {
         return true;
@@ -1985,7 +2110,8 @@ extern "C" bool yoloface_detection_is_active(void)
 
 extern "C" bool yoloface_face_recognition_ui_is_active(void)
 {
-    return s_yoloface_started && s_yoloface_lvgl_camera_blend;
+    return s_yoloface_started && s_yoloface_lvgl_camera_blend &&
+           s_yoloface_state != YOLOFACE_STATE_SUSPENDED;
 }
 
 extern "C" bool yoloface_face_recognition_is_ready(void)
@@ -1993,7 +2119,7 @@ extern "C" bool yoloface_face_recognition_is_ready(void)
     return s_yoloface_face_recognition_ready;
 }
 
-static int yoloface_detection_stop(void)
+static int yoloface_detection_stop(bool keep_camera_for_archive)
 {
     if (!s_yoloface_started) {
         s_yoloface_state = YOLOFACE_STATE_IDLE;
@@ -2031,6 +2157,24 @@ static int yoloface_detection_stop(void)
     }
 #endif
 
+    if (keep_camera_for_archive && s_yoloface_lvgl_camera_blend &&
+        s_video_reator != NULL) {
+        int suspend_ret = s_video_reator->SuspendDetection();
+        if (suspend_ret == BK_OK) {
+            (void)bk_camera_lvgl_blend_set_boxes(NULL, 0);
+            /* The async blender owns the LVGL flush path (ap_main.c routes every
+             * flush through it while active) and only produces output when a
+             * camera frame arrives. Leaving it active with frames suspended
+             * freezes the panel, so the archive page never becomes visible.
+             * Tear down the blend only; MP/sensor/ISP stay powered. */
+            (void)bk_camera_lvgl_blend_stop();
+            s_yoloface_state = YOLOFACE_STATE_SUSPENDED;
+            return 0;
+        }
+        bk_printf("yoloface_detection_stop: SuspendDetection failed (%d), full stop\n",
+                  suspend_ret);
+    }
+
     if (s_yoloface_lvgl_camera_blend) {
         (void)yoloface_mp_reader_stop();
     }
@@ -2057,7 +2201,24 @@ static int yoloface_detection_stop(void)
         if (!s_yoloface_lvgl_camera_blend) {
             (void)s_video_reator->CloseDisplay();
         }
-        (void)s_video_reator->CloseCamera();
+        int close_ret = s_video_reator->CloseCamera();
+        if (close_ret != BK_OK) {
+            rtos_delay_milliseconds(30);
+            close_ret = s_video_reator->CloseCamera();
+        }
+        if (close_ret != BK_OK) {
+            bk_printf("yoloface_detection_stop: CloseCamera failed (%d), rollback\n",
+                      close_ret);
+#if CONFIG_LVGL
+            if (s_yoloface_lvgl_stopped) {
+                (void)bk_robot_lvgl_resume_display();
+                lv_vendor_start();
+                s_yoloface_lvgl_stopped = false;
+            }
+#endif
+            s_yoloface_state = YOLOFACE_STATE_RUNNING;
+            return close_ret;
+        }
         delete s_video_reator;
         s_video_reator = NULL;
     }
@@ -2096,7 +2257,7 @@ static void yoloface_detection_exit_task(void *arg)
     s_yoloface_return_to_archive = false;
     s_yoloface_pending_exit = YOLOFACE_EXIT_NONE;
 
-    int ret = yoloface_detection_stop();
+    int ret = yoloface_detection_stop(target == YOLOFACE_EXIT_TO_ARCHIVE);
     if (ret != 0) {
         bk_printf("yoloface_detection_exit_task: stop failed (%d)\n", ret);
         goto done;
@@ -2188,7 +2349,7 @@ static int yoloface_detection_exit_request(yoloface_exit_target_t target)
     }
     return 0;
 #else
-    return yoloface_detection_stop();
+    return yoloface_detection_stop(false);
 #endif
 }
 

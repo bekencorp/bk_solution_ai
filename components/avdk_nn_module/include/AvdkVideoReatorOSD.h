@@ -84,6 +84,16 @@ public:
     int start();
     int stop();
 
+    /**
+     * @brief Park the SP consumer while keeping MP streaming and the ISP powered.
+     *
+     * Stops the worker thread and closes only the SP channel; the frame buffer,
+     * MP channel, sensor and ISP stay up so ResumeDetection() needs no reopen.
+     */
+    int SuspendDetection();
+    /** @brief Reopen SP and restart the worker after SuspendDetection(). */
+    int ResumeDetection();
+
     int OpenISPCamera();
 
     int CloseCamera();
@@ -93,6 +103,10 @@ public:
     int CloseDisplay();
 
     void WorkerThread();
+
+protected:
+    /* Stop the worker thread but keep the frame buffer for a later restart. */
+    int PauseWorker();
 };
 
 
