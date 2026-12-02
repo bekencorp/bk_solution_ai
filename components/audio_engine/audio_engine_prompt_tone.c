@@ -17,7 +17,7 @@
 #include <components/bk_player_service_types.h>
 #include <components/bk_audio/audio_pipeline/audio_element.h>
 #include <components/bk_audio/audio_pipeline/rb_port.h>
-#include <components/bk_audio/audio_streams/onboard_speaker_stream.h>
+#include <components/bk_audio/audio_streams/onboard_speaker_stream_v2.h>
 #include "audio_engine_prompt_tone.h"
 #include "app_event.h"
 #if CONFIG_AE_PROMPT_TONE_SOURCE_VFS

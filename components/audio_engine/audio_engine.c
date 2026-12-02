@@ -19,8 +19,6 @@
 #endif
 #if CONFIG_ADK_ONBOARD_SPEAKER_STREAM_V2
 #include <components/bk_audio/audio_streams/onboard_speaker_stream_v2.h>
-#else
-#include <components/bk_audio/audio_streams/onboard_speaker_stream.h>
 #endif
 #if CONFIG_BK_FACTORY_CONFIG
 #include "bk_factory_config.h"

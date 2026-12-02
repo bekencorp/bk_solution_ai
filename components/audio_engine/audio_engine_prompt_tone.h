@@ -15,7 +15,7 @@
 #pragma once
 
 #include <common/bk_include.h>
-#include <components/bk_audio/audio_streams/onboard_speaker_stream.h>
+#include <components/bk_audio/audio_streams/onboard_speaker_stream_v2.h>
 
 #ifdef __cplusplus
 extern "C" {
