@@ -284,17 +284,6 @@ Transfer Control Interface
 .. code-block:: C
 
     /**
-     * @brief Set camera transfer callback
-     * 
-     * @param cb Transfer callback pointer (media_transfer_cb_t *)
-     * 
-     * @return int 
-     *         - BK_OK: Success
-     *         - BK_FAIL: Failure
-     */
-    int video_engine_set_camera_transfer_callback(void *cb);
-
-    /**
      * @brief Start video transfer task
      * 
      * This function creates a task that continuously gets frames from frame queue and processes through registered transfer callback.

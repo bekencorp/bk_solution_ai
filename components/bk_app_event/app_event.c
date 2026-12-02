@@ -45,10 +45,6 @@ typedef enum {
 #if CONFIG_BK_SMART_CONFIG
 #include "bk_smart_config.h"
 #endif
-#if CONFIG_DUAL_SCREEN_AVI_PLAYER
-#include "bk_dual_screen_avi_player.h"
-#include "bk_partition.h"
-#endif
 #include "bat_monitor.h"
 #include "bk_ota_private.h"
 
@@ -637,9 +633,6 @@ static void app_event_thread(beken_thread_arg_t data)
 #endif
                     bk_pm_module_vote_cpu_freq(PM_DEV_ID_AUDIO, PM_CPU_FRQ_480M);
                     bk_wifi_sta_pm_disable();
-#if CONFIG_DUAL_SCREEN_AVI_PLAYER
-                    bk_dual_screen_avi_player_start(PATH_SD_FILE("genie_eye.avi"));
-#endif
                     //TODO optimize
                     // if (!is_network_provisioning){
                     //     led_app_set(LED_OFF_GREEN,0);
@@ -652,9 +645,6 @@ static void app_event_thread(beken_thread_arg_t data)
                     LOGI("APP_EVT_ASR_STANDBY\n");
 #if CONFIG_AE_SUPPORT_PROMPT_TONE && !(CONFIG_A2DP_SINK_DEMO || CONFIG_HFP_HF_DEMO)
                     app_play_prompt_tone(APP_EVT_ASR_STANDBY);
-#endif
-#if CONFIG_DUAL_SCREEN_AVI_PLAYER
-                    bk_dual_screen_avi_player_stop();
 #endif
                     //bk_wifi_sta_pm_enable();
 
@@ -678,9 +668,6 @@ static void app_event_thread(beken_thread_arg_t data)
                     warning_state &= ~ (HIGH_PRIORITY_WARNING_MASK);
 #if CONFIG_AE_SUPPORT_PROMPT_TONE
                     app_play_prompt_tone(APP_EVT_NETWORK_PROVISIONING);
-#endif
-#if (CONFIG_DUAL_SCREEN_AVI_PLAY) && (CONFIG_PSRAM)
-                    //media_app_lvgl_switch_ui(LVGL_UI_DISP_IN_TEXT);
 #endif
                     break;
 

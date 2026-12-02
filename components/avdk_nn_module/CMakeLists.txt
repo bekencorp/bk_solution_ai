@@ -1,7 +1,4 @@
-set(incs
-    include
-    ../../tflite_micro/gesture_detection/ap/ui/beken_generated
-)
+set(incs include)
 # The whole module is a TFLite Micro consumer: with TFLITE_MICRO off (e.g.
 # beken_muse) the tensorflow headers are not on the include path and none of
 # these sources can compile. Register the component empty in that case.

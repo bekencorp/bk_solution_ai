@@ -90,11 +90,6 @@ static avdk_err_t bkmm_frame_free(void *ptr)
     return AVDK_ERR_OK;
 }
 
-avdk_err_t app_gpu_frame_free(void *ptr)
-{
-    return bkmm_frame_free(ptr);
-}
-
 avdk_err_t app_gpu_lock(void)
 {
     /* Shared VG-Lite HW lock; no longer depends on bk_gpu ctlr handle. */

@@ -284,17 +284,6 @@ Video Engine 的初始化流程如下：
 .. code:: c
 
     /**
-     * @brief 设置摄像头传输回调
-     * 
-     * @param cb 传输回调指针 (media_transfer_cb_t *)
-     * 
-     * @return int 
-     *         - BK_OK: 成功
-     *         - BK_FAIL: 失败
-     */
-    int video_engine_set_camera_transfer_callback(void *cb);
-
-    /**
      * @brief 启动视频传输任务
      * 
      * 该函数创建一个任务，持续从帧队列中取帧并通过注册的传输回调处理。

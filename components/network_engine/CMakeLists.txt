@@ -23,18 +23,6 @@ list(APPEND srcs
 )
 endif()
 
-if (CONFIG_BK_WSS_TRANS)
-list(APPEND incs
-            bk_wss
-)
-
-list(APPEND srcs
-	bk_wss/bk_wss.c
-	bk_wss/bk_wss_main.c
-	bk_wss/bk_wss_debug.c
-)
-endif()
-
 if (CONFIG_BK_TRANS_EN)
 list(APPEND incs
             bk_trans
@@ -56,19 +44,6 @@ list(APPEND srcs
     volc_rtc/volc_rtc_engine.c
     volc_rtc/volc_agent_engine.c
     volc_rtc/agent_utils/RtcWebClientUtils.c
-)
-endif()
-
-if (CONFIG_LINGXIN_AI_EN)
-list(APPEND srcs
-    lingxin_wss/lingxin_wss_main.c
-)
-endif()
-
-if (CONFIG_ALIYUN_MMI_EN)
-list(APPEND srcs
-    aliyun_wss/ali_wss_main.c
-    aliyun_wss/ali_wss.c
 )
 endif()
 

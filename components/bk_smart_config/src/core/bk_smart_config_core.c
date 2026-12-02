@@ -629,9 +629,6 @@ void bk_sconf_switch_ir_mode_handler(void)
             goto exit;
         }
 
-        #if (CONFIG_DUAL_SCREEN_AVI_PLAY)
-        //TODO: switch to vision screen
-        #endif
         is_enable_ir_mode = true;
         LOGI("%s %d, Successfully switched to vision mode\r\n", __func__, __LINE__);
     }
@@ -648,9 +645,6 @@ void bk_sconf_switch_ir_mode_handler(void)
             LOGE("%s: Failed to deinitialize video engine, ret=%d\n", __func__, ret);
             goto exit;
         }
-        #endif
-        #if (CONFIG_DUAL_SCREEN_AVI_PLAY)
-        //TODO: switch to text screen
         #endif
         is_enable_ir_mode = false;
         LOGI("%s %d, Successfully switched to text mode\r\n", __func__, __LINE__);

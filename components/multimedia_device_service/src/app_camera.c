@@ -108,7 +108,7 @@ static void app_camera_tp_resume(bool suspended)
  * app_isp_mipi_camera_turn_on/off. Higher layers MUST NOT vote
  * PM_AUXLDO_USER_CAMERA themselves to avoid double-voting.
  */
-avdk_err_t app_mipi_camera_power_enable(bool enable)
+static avdk_err_t app_mipi_camera_power_enable(bool enable)
 {
     int ldo_en = enable ? PM_AUXLDO_ENABLE : PM_AUXLDO_DISABLE;
     LOGI("%s, iovdd dvdd enable: %d\n", __func__, ldo_en);
@@ -572,11 +572,6 @@ int app_isp_camera_channel_read(uint8_t channel, uint8_t *frame, uint32_t size, 
     }
     LOGE("%s, %d, invalid channel: %d\n", __func__, __LINE__, channel);
     return AVDK_ERR_INVAL;
-}
-
-int app_isp_camera_soft_reset(void)
-{
-    return bk_isp_camera_ctlr_ioctl(isp_cam_handle.camera_ctlr_handle, BK_CAM_IOCTL_SOFTRESET, NULL);
 }
 
 bool app_isp_camera_state_get(void)

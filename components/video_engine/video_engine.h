@@ -115,17 +115,6 @@ int video_engine_stop(void);
 int video_engine_camera_turn_on(camera_parameters_t *parameters);
 
 /**
- * @brief Set camera transfer callback
- * 
- * @param cb Transfer callback pointer (media_transfer_cb_t *)
- * 
- * @return
- *    - BK_OK: Success
- *    - BK_FAIL: Failed
- */
-int video_engine_set_camera_transfer_callback(void *cb);
-
-/**
  * @brief Start video transfer task
  * 
  * This function creates a task that continuously pops frames from
