@@ -10,6 +10,7 @@
 
 #include "beken_ui.h"
 #include "demo/car_tracking.h"
+#include "demo/pet_detection.h"
 #include "event_runtime.h"
 #include "hand_gesture_detection.h"
 #include "palm_detection.h"
@@ -249,6 +250,12 @@ static bool nav_cli_exit_overlay_if_active(void)
     if (car_detection_is_active()) {
         BK_LOGI(NAV_CLI_TAG, "exit car tracking overlay\n");
         (void)car_detection_exit_to_menu();
+        return true;
+    }
+
+    if (pet_detection_is_active()) {
+        BK_LOGI(NAV_CLI_TAG, "exit pet detection overlay\n");
+        (void)pet_detection_exit_to_menu();
         return true;
     }
 

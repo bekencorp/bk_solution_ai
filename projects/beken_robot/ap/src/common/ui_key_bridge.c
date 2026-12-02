@@ -33,6 +33,7 @@
 #include "yoloface_detection.h"
 #include "hand_gesture_detection.h"
 #include "demo/car_tracking.h"
+#include "demo/pet_detection.h"
 
 #include <key_app_service.h>
 #include <components/log.h>
@@ -43,7 +44,8 @@
 static bool ui_key_overlay_demo_active(void)
 {
     return palm_detection_is_active() || yoloface_detection_is_active()
-        || hand_gesture_detection_is_active() || car_detection_is_active();
+        || hand_gesture_detection_is_active() || car_detection_is_active()
+        || pet_detection_is_active();
 }
 
 static bool ui_key_overlay_exit_event(uint8_t event)
@@ -78,6 +80,11 @@ static void ui_key_overlay_exit(void)
     if (car_detection_is_active()) {
         LOGI("exit car tracking overlay\r\n");
         (void)car_detection_exit_to_menu();
+        return;
+    }
+    if (pet_detection_is_active()) {
+        LOGI("exit pet detection overlay\r\n");
+        (void)pet_detection_exit_to_menu();
     }
 }
 
