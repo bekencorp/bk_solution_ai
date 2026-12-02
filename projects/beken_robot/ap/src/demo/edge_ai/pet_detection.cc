@@ -22,6 +22,10 @@ extern "C" {
 #if CONFIG_LVGL
 extern "C" {
 #include "lvgl.h"
+/* The C OSD header has a struct member named "delete", which is a C++ keyword. */
+#define delete bk_osd_delete_member
+#include "components/bk_draw_osd.h"
+#undef delete
 #include "lv_vendor.h"
 #include "beken_ui.h"
 #include "event_runtime.h"
@@ -55,6 +59,80 @@ extern "C" int pet_detection_exit_to_menu(void);
 
 #if CONFIG_LVGL
 static beken_thread_t s_pet_detection_exit_thread = NULL;
+static bk_draw_osd_ctlr_handle_t s_pet_osd = NULL;
+static int s_pet_osd_class_id = -1;
+
+static int pet_detection_osd_create(void)
+{
+    osd_ctlr_config_t config = {0};
+    config.gpu = app_gpu_handle_get();
+    config.panel_w = PET_DETECTION_DISPLAY_W;
+    config.panel_h = PET_DETECTION_DISPLAY_H;
+    config.osd_rotate_degree = 270;
+    config.src_format = BK_PIXEL_FORMAT_ABGR8888;
+
+    avdk_err_t ret = bk_draw_osd_new(&s_pet_osd, &config);
+    if (ret != AVDK_ERR_OK) {
+        bk_printf("pet_detection_osd_create: failed (%d)\n", ret);
+        s_pet_osd = NULL;
+        return ret;
+    }
+
+    s_pet_osd_class_id = -1;
+    return BK_OK;
+}
+
+static void pet_detection_osd_clear(void)
+{
+    if (s_pet_osd == NULL || s_pet_osd_class_id < 0) {
+        return;
+    }
+
+    avdk_err_t ret = bk_draw_osd_clear(s_pet_osd);
+    if (ret != AVDK_ERR_OK) {
+        bk_printf("pet_detection_osd_clear: failed (%d)\n", ret);
+    }
+    s_pet_osd_class_id = -1;
+}
+
+static void pet_detection_osd_show(int class_id, const char *class_name)
+{
+    if (s_pet_osd == NULL || class_name == NULL ||
+        (class_id != 0 && class_id != 1) || s_pet_osd_class_id == class_id) {
+        return;
+    }
+
+    avdk_err_t ret = bk_draw_osd_clear(s_pet_osd);
+    if (ret == AVDK_ERR_OK) {
+        ret = bk_draw_osd_text(s_pet_osd, OSD_FONT_LVGL, LV_FONT_DEFAULT,
+                               class_name, 24, 8, 0x00FFFFFF, 2);
+    }
+    if (ret != AVDK_ERR_OK) {
+        bk_printf("pet_detection_osd_show: failed (%d)\n", ret);
+        s_pet_osd_class_id = -1;
+        return;
+    }
+
+    s_pet_osd_class_id = class_id;
+}
+
+static void pet_detection_osd_destroy(void)
+{
+    if (s_pet_osd != NULL) {
+        (void)bk_draw_osd_delete(s_pet_osd);
+        s_pet_osd = NULL;
+    }
+    s_pet_osd_class_id = -1;
+}
+#else
+static int pet_detection_osd_create(void) { return BK_OK; }
+static void pet_detection_osd_clear(void) {}
+static void pet_detection_osd_show(int class_id, const char *class_name)
+{
+    (void)class_id;
+    (void)class_name;
+}
+static void pet_detection_osd_destroy(void) {}
 #endif
 
 #if CONFIG_LVGL && CONFIG_TP
@@ -65,10 +143,18 @@ static void pet_detection_overlay_back(void *arg)
 }
 #endif
 
+static void pet_detection_result_cb(int class_id, const char *class_name, float score, int count)
+{
+    bk_printf("pet_detection_result_cb: count=%d class_id=%d (%s) score=%.3f\n",
+              count, class_id, (class_name != NULL) ? class_name : "?", score);
+    pet_detection_osd_show(class_id, class_name);
+}
+
 static void pet_detection_box_cb(Box *boxes, int count)
 {
     if (boxes == NULL || count <= 0) {
         box_detection_path_clear();
+        pet_detection_osd_clear();
         return;
     }
 
@@ -157,6 +243,7 @@ static void pet_detection_start_task(void *arg)
         goto fail;
     }
     s_model->setBoxDetectionCallback(pet_detection_box_cb);
+    s_model->setPetDetectionResultCallback(pet_detection_result_cb);
     s_model->setModelFilePath(PET_DETECTION_MODEL_SD_PATH);
     bk_printf("pet_detection_start_task: model created, path=%s\n",
               PET_DETECTION_MODEL_SD_PATH);
@@ -196,6 +283,12 @@ static void pet_detection_start_task(void *arg)
     }
     bk_printf("pet_detection_start_task: lcd/display opened\n");
 
+    ret = pet_detection_osd_create();
+    if (ret != BK_OK) {
+        bk_printf("pet_detection_start_task: OSD create failed (%d)\n", ret);
+        goto fail;
+    }
+
     ret = s_video_reator->start();
     if (ret != BK_OK) {
         bk_printf("pet_detection_start_task: start failed (%d)\n", ret);
@@ -216,6 +309,8 @@ static void pet_detection_start_task(void *arg)
 
 fail:
     bk_printf("pet_detection_start_task: failed (%d), aborting\n", ret);
+
+    pet_detection_osd_destroy();
 
     if (s_video_reator != NULL) {
         (void)s_video_reator->stop();
@@ -345,6 +440,7 @@ static int pet_detection_worker_stop(void)
         }
     }
 
+    pet_detection_osd_destroy();
     box_detection_path_clear();
 
     if (s_video_reator != NULL) {
