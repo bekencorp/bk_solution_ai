@@ -34,6 +34,12 @@
 #include "muse_voice_proto.h"
 #include "ui/voice_chat_page.h" /* voice_chat_page_is_active() */
 
+#if CONFIG_BEKEN_KWS
+/* TODO: replace with the license credentials assigned by BEKEN. */
+#define KWS_DEFAULT_LICENSE_ID  "F9DD065ED8EA9968"
+#define KWS_DEFAULT_LICENSE_KEY "7D0B3BED51485FBCFF04D3E7F9056675"
+extern int bkkws_auth_set_default_cred(const char *id, const char *key);
+#endif
 #define TAG "muse_voice"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
 #define LOGD(...) BK_LOGD(TAG, ##__VA_ARGS__)
@@ -3012,6 +3018,13 @@ void muse_voice_on_tick(void)
 int muse_voice_init(void)
 {
     uint32_t i;
+
+#if CONFIG_BEKEN_KWS
+    if (bkkws_auth_set_default_cred(KWS_DEFAULT_LICENSE_ID,
+                                    KWS_DEFAULT_LICENSE_KEY) != 0) {
+        LOGE("bkkws auth cred invalid\r\n");
+    }
+#endif
 
     if (rtos_init_mutex(&s_voice.lock) != BK_OK) {
         return -1;

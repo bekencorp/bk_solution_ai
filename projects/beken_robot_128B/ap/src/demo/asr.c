@@ -24,6 +24,14 @@
 
 #define TAG "asr_demo"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
+#define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
+
+#if CONFIG_BEKEN_KWS
+/* please replace with your own license credentials. */
+#define KWS_DEFAULT_LICENSE_ID  "F9DD065ED8EA9968"
+#define KWS_DEFAULT_LICENSE_KEY "7D0B3BED51485FBCFF04D3E7F9056675"
+extern int bkkws_auth_set_default_cred(const char *id, const char *key);
+#endif
 
 static volatile bool s_phrase_pending;
 static char s_phrase_text[32];
@@ -173,6 +181,12 @@ static void asr_phrase_evt_cb(app_evt_msg_t *msg, void *user_data)
 
 int asr_init(void)
 {
+#if CONFIG_BEKEN_KWS
+    if (bkkws_auth_set_default_cred(KWS_DEFAULT_LICENSE_ID,
+                                    KWS_DEFAULT_LICENSE_KEY) != 0) {
+        LOGE("bkkws auth cred invalid\r\n");
+    }
+#endif
 #if CONFIG_APP_EVT
     (void)app_event_register_handler(APP_EVT_ASR_NIHAOBOTONG,
                                      asr_phrase_evt_cb, NULL);
